@@ -1,0 +1,744 @@
+/**
+ * TYChat Hub：TCP 聊天服务端。
+ *
+ * 职责：
+ *  - 管理客户端连接（握手 → 鉴权 → READY）
+ *  - 消息落库并扇出（群聊按频道成员，私聊按双方）
+ *  - 断点补拉（sync.pull）
+ *  - 心跳超时踢人
+ *
+ * 不含：UDP 发现（discovery.js）、文件传输、TLS。
+ */
+
+import net from 'node:net';
+import { pathToFileURL } from 'node:url';
+
+import {
+  DEAD_TIMEOUT_MS,
+  DISCOVERY_PORT,
+  ERR,
+  MAX_TEXT_LEN,
+  MSG,
+  PROTOCOL_VERSION,
+  DEFAULT_PORT,
+  SYNC_BATCH_LIMIT,
+} from './constants.js';
+import { FrameDecoder, encodeFrame, ProtocolError } from './frame.js';
+import { Discovery } from './discovery.js';
+import {
+  dmChannelId,
+  isChannelTarget,
+  isUserTarget,
+  makeEnvelope,
+  makeError,
+  uuidv7,
+  validateEnvelope,
+} from './proto.js';
+import { Store, DEFAULT_CHANNEL } from './store.js';
+
+const STATE = Object.freeze({
+  NEW: 'NEW',
+  HELLO: 'HELLO',
+  AUTHED: 'AUTHED',
+});
+
+const MAX_NAME_LEN = 32;
+
+/**
+ * @typedef {object} Client
+ * @property {string} id
+ * @property {import('node:net').Socket} socket
+ * @property {FrameDecoder} decoder
+ * @property {string} state
+ * @property {string|null} userId
+ * @property {string} name
+ * @property {string|null} pubkey
+ * @property {Set<string>} channels
+ * @property {number} lastFrameAt
+ * @property {number} connectedAt
+ * @property {boolean} closed
+ */
+
+export class Hub {
+  #server = null;
+  #store;
+  #invite;
+  #serverName;
+  #serverId;
+  #port;
+  #deadTimeoutMs;
+  #sweeper = null;
+  #log;
+
+  /** @type {Set<Client>} */
+  #clients = new Set();
+
+  /**
+   * @param {object} opts
+   * @param {Store} opts.store
+   * @param {string} opts.invite 邀请码（不区分大小写）
+   * @param {string} [opts.serverName]
+   * @param {number} [opts.port] 0 表示随机端口
+   * @param {number} [opts.deadTimeoutMs]
+   * @param {{info:Function,warn:Function,error:Function}} [opts.logger]
+   */
+  constructor({
+    store,
+    invite,
+    serverName = 'TYChat Hub',
+    port = DEFAULT_PORT,
+    deadTimeoutMs = DEAD_TIMEOUT_MS,
+    logger = console,
+  } = {}) {
+    if (!store) throw new Error('Hub 需要 store');
+    if (!invite) throw new Error('Hub 需要 invite');
+
+    this.#store = store;
+    this.#invite = String(invite);
+    this.#serverName = serverName;
+    this.#serverId = `srv_${uuidv7().slice(0, 8)}`;
+    this.#port = port;
+    this.#deadTimeoutMs = deadTimeoutMs;
+    this.#log = logger;
+  }
+
+  get port() {
+    return this.#port;
+  }
+
+  get serverId() {
+    return this.#serverId;
+  }
+
+  get serverName() {
+    return this.#serverName;
+  }
+
+  get invite() {
+    return this.#invite;
+  }
+
+  get clientCount() {
+    return this.#clients.size;
+  }
+
+  /** 在线用户数（已鉴权） */
+  get onlineCount() {
+    let n = 0;
+    for (const c of this.#clients) if (c.state === STATE.AUTHED) n++;
+    return n;
+  }
+
+  // =========================================================================
+  // 生命周期
+  // =========================================================================
+
+  /** @returns {Promise<number>} 实际监听端口 */
+  async start() {
+    if (this.#server) throw new Error('Hub 已经启动');
+
+    this.#server = net.createServer((sock) => this.#accept(sock));
+    this.#server.on('error', (err) => this.#log.error(`[hub] server error: ${err.message}`));
+
+    await new Promise((resolve, reject) => {
+      const onError = (err) => {
+        this.#server?.off('listening', onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        this.#server?.off('error', onError);
+        resolve();
+      };
+      this.#server.once('error', onError);
+      this.#server.once('listening', onListening);
+      this.#server.listen(this.#port, '0.0.0.0');
+    });
+
+    this.#port = /** @type {import('node:net').AddressInfo} */ (this.#server.address()).port;
+
+    const sweepMs = Math.max(100, Math.min(Math.floor(this.#deadTimeoutMs / 3), 5000));
+    this.#sweeper = setInterval(() => this.#sweep(), sweepMs);
+    this.#sweeper.unref?.();
+
+    this.#log.info(`[hub] 监听 0.0.0.0:${this.#port}  (${this.#serverName}, ${this.#serverId})`);
+    return this.#port;
+  }
+
+  async close() {
+    if (this.#sweeper) {
+      clearInterval(this.#sweeper);
+      this.#sweeper = null;
+    }
+    for (const c of this.#clients) {
+      try {
+        c.socket.destroy();
+      } catch {
+        /* ignore */
+      }
+    }
+    this.#clients.clear();
+
+    if (this.#server) {
+      const server = this.#server;
+      this.#server = null;
+      await new Promise((resolve) => server.close(() => resolve()));
+    }
+  }
+
+  // =========================================================================
+  // 连接
+  // =========================================================================
+
+  #accept(socket) {
+    socket.setNoDelay(true);
+
+    /** @type {Client} */
+    const client = {
+      id: uuidv7(),
+      socket,
+      decoder: new FrameDecoder(),
+      state: STATE.NEW,
+      userId: null,
+      name: '匿名',
+      pubkey: null,
+      channels: new Set(),
+      lastFrameAt: Date.now(),
+      connectedAt: Date.now(),
+      closed: false,
+    };
+
+    this.#clients.add(client);
+    this.#log.info(`[hub] + ${client.id.slice(0, 8)} from ${socket.remoteAddress}`);
+
+    socket.on('data', (chunk) => this.#onData(client, chunk));
+    socket.on('error', (err) => this.#drop(client, `socket error: ${err.message}`));
+    socket.on('end', () => this.#drop(client, 'peer ended'));
+    socket.on('close', () => this.#drop(client, 'closed'));
+  }
+
+  #onData(client, chunk) {
+    if (client.closed) return;
+    client.lastFrameAt = Date.now();
+
+    let frames;
+    try {
+      frames = client.decoder.push(chunk);
+    } catch (err) {
+      if (err instanceof ProtocolError) {
+        this.#fail(client, err.code, err.message);
+      } else {
+        this.#log.error('[hub] 解码异常', err);
+        this.#fail(client, ERR.SERVER_ERROR, 'internal decode error');
+      }
+      return;
+    }
+
+    for (const env of frames) {
+      if (client.closed) break;
+      this.#onFrame(client, env);
+    }
+  }
+
+  #onFrame(client, env) {
+    const v = validateEnvelope(env);
+    if (!v.ok) {
+      this.#fail(client, v.code, v.message);
+      return;
+    }
+
+    switch (env.type) {
+      case MSG.HELLO:
+        this.#onHello(client, env);
+        return;
+      case MSG.AUTH_JOIN:
+        this.#onAuthJoin(client, env);
+        return;
+      case MSG.PING:
+        this.#send(client, makeEnvelope({ type: MSG.PONG, body: { time: Date.now() } }));
+        return;
+      default:
+        break;
+    }
+
+    if (client.state !== STATE.AUTHED) {
+      this.#fail(client, ERR.UNAUTHORIZED, '必须先完成 hello 与 auth.join');
+      return;
+    }
+
+    switch (env.type) {
+      case MSG.CHAT_SEND:
+        this.#onChatSend(client, env);
+        break;
+      case MSG.SYNC_PULL:
+        this.#onSyncPull(client, env);
+        break;
+      case MSG.READ_MARK:
+        this.#onReadMark(client, env);
+        break;
+      case MSG.TYPING:
+        this.#onTyping(client, env);
+        break;
+      case MSG.WELCOME:
+      case MSG.AUTH_OK:
+      case MSG.AUTH_ERR:
+      case MSG.CHAT_ACK:
+      case MSG.CHAT_RECV:
+      case MSG.SYNC_CHUNK:
+      case MSG.PRESENCE:
+      case MSG.PONG:
+      case MSG.ERROR:
+        // 客户端不应发送这些，静默忽略
+        break;
+      default:
+        // 未知类型：忽略（协议允许）
+        break;
+    }
+  }
+
+  // =========================================================================
+  // 握手与鉴权
+  // =========================================================================
+
+  #onHello(client, env) {
+    if (client.state !== STATE.NEW) {
+      this.#fail(client, ERR.BAD_FRAME, '重复的 hello');
+      return;
+    }
+
+    const ver = Number(env.body?.ver);
+    if (ver !== PROTOCOL_VERSION) {
+      this.#fail(client, ERR.PROTOCOL_MISMATCH, `协议版本不兼容：客户端 ${ver}，服务端 ${PROTOCOL_VERSION}`);
+      return;
+    }
+
+    const rawName = typeof env.body?.name === 'string' ? env.body.name.trim() : '';
+    client.name = (rawName || '匿名').slice(0, MAX_NAME_LEN);
+    client.pubkey = typeof env.body?.pubkey === 'string' ? env.body.pubkey.slice(0, 256) : null;
+    client.state = STATE.HELLO;
+
+    this.#send(
+      client,
+      makeEnvelope({
+        type: MSG.WELCOME,
+        body: {
+          server_id: this.#serverId,
+          server_name: this.#serverName,
+          server_time: Date.now(),
+          protocol: PROTOCOL_VERSION,
+          max_seq: this.#store.maxSeq(),
+          channels: this.#store.listChannels(),
+        },
+      }),
+    );
+  }
+
+  #onAuthJoin(client, env) {
+    if (client.state !== STATE.HELLO) {
+      this.#fail(client, ERR.UNAUTHORIZED, '必须先发送 hello');
+      return;
+    }
+
+    const invite = String(env.body?.invite ?? '').trim();
+    if (invite.toUpperCase() !== this.#invite.toUpperCase()) {
+      this.#log.warn(`[hub] 邀请码错误 from ${client.socket.remoteAddress}`);
+      this.#send(
+        client,
+        makeEnvelope({
+          type: MSG.AUTH_ERR,
+          body: { code: ERR.BAD_INVITE, message: '邀请码错误', retry_after: 0 },
+        }),
+      );
+      return;
+    }
+
+    const { user } = this.#store.findOrCreateUserByName(client.name, client.pubkey);
+    if (user.banned) {
+      this.#send(
+        client,
+        makeEnvelope({
+          type: MSG.AUTH_ERR,
+          body: { code: ERR.UNAUTHORIZED, message: '该用户已被禁用', retry_after: 0 },
+        }),
+      );
+      return;
+    }
+
+    this.#store.addMember(DEFAULT_CHANNEL, user.id);
+    this.#store.touchUser(user.id);
+
+    client.userId = user.id;
+    client.name = user.name;
+    client.state = STATE.AUTHED;
+    client.channels = new Set(this.#store.listUserChannels(user.id).map((c) => c.id));
+
+    this.#log.info(`[hub] ✓ ${user.id} (${user.name}) 已登录`);
+
+    this.#send(
+      client,
+      makeEnvelope({
+        type: MSG.AUTH_OK,
+        body: {
+          user_id: user.id,
+          name: user.name,
+          max_seq: this.#store.maxSeq(),
+          channels: this.#store.listUserChannels(user.id),
+        },
+      }),
+    );
+
+    this.#broadcastPresence();
+  }
+
+  // =========================================================================
+  // 聊天
+  // =========================================================================
+
+  #onChatSend(client, env) {
+    const body = env.body ?? {};
+    const kind = typeof body.kind === 'string' ? body.kind : 'text';
+    if (kind !== 'text') {
+      this.#sendError(client, ERR.BAD_FRAME, `不支持的消息类型: ${kind}`, env.id);
+      return;
+    }
+
+    const text = typeof body.text === 'string' ? body.text : '';
+    if (text.length === 0) {
+      this.#sendError(client, ERR.BAD_FRAME, '消息内容为空', env.id);
+      return;
+    }
+    if (text.length > MAX_TEXT_LEN) {
+      this.#sendError(client, ERR.PAYLOAD_TOO_LARGE, `消息超过 ${MAX_TEXT_LEN} 字符`, env.id);
+      return;
+    }
+
+    const to = env.to;
+    /** @type {string} */
+    let channel;
+    /** @type {'user'|'channel'} */
+    let target;
+
+    if (isChannelTarget(to)) {
+      channel = to;
+      target = 'channel';
+      if (!this.#store.getChannel(channel)) {
+        this.#sendError(client, ERR.NOT_FOUND, `频道不存在: ${channel}`, env.id);
+        return;
+      }
+      if (!this.#store.isMember(channel, client.userId)) {
+        this.#sendError(client, ERR.NOT_FOUND, `不在频道中: ${channel}`, env.id);
+        return;
+      }
+    } else if (isUserTarget(to)) {
+      target = 'user';
+      const peer = this.#store.getUser(to);
+      if (!peer) {
+        this.#sendError(client, ERR.NOT_FOUND, `用户不存在: ${to}`, env.id);
+        return;
+      }
+      if (to === client.userId) {
+        this.#sendError(client, ERR.BAD_FRAME, '不能给自己发私聊', env.id);
+        return;
+      }
+      channel = dmChannelId(client.userId, to);
+      this.#ensureDm(channel, client.userId, to);
+    } else {
+      this.#sendError(client, ERR.BAD_FRAME, `非法收件人: ${to}`, env.id);
+      return;
+    }
+
+    let result;
+    try {
+      result = this.#store.appendMessage({
+        id: env.id,
+        channel,
+        sender: client.userId,
+        ts: env.ts,
+        kind,
+        body: { kind, text },
+        replyTo: typeof body.reply_to === 'string' ? body.reply_to : null,
+      });
+    } catch (err) {
+      this.#log.error('[hub] 写入消息失败', err);
+      this.#sendError(client, ERR.SERVER_ERROR, '服务端写入失败', env.id);
+      return;
+    }
+
+    // 先 ack，保证发送方拿到权威 seq
+    this.#send(
+      client,
+      makeEnvelope({
+        type: MSG.CHAT_ACK,
+        body: { id: env.id, seq: result.seq },
+      }),
+    );
+
+    // 再扇出（含发送者，客户端按 id 去重）
+    const out = result.message;
+    if (target === 'user') {
+      const peerId = to;
+      for (const c of this.#clients) {
+        if (c.state !== STATE.AUTHED || c.closed) continue;
+        if (c.userId === client.userId || c.userId === peerId) this.#send(c, out);
+      }
+    } else {
+      this.#deliverToChannel(channel, out);
+    }
+  }
+
+  #onSyncPull(client, env) {
+    const body = env.body ?? {};
+    const channel = typeof body.channel === 'string' ? body.channel : '';
+    const afterSeq = Number.isSafeInteger(body.after_seq) ? Math.max(0, body.after_seq) : 0;
+    const limit = Number.isSafeInteger(body.limit) ? body.limit : SYNC_BATCH_LIMIT;
+
+    if (!channel) {
+      this.#sendError(client, ERR.BAD_FRAME, 'sync.pull 缺少 channel', env.id);
+      return;
+    }
+    if (!this.#store.getChannel(channel) || !this.#store.isMember(channel, client.userId)) {
+      this.#sendError(client, ERR.NOT_FOUND, `频道不可读: ${channel}`, env.id);
+      return;
+    }
+
+    const { msgs, hasMore, lastSeq } = this.#store.messagesAfter(channel, afterSeq, limit);
+    this.#send(
+      client,
+      makeEnvelope({
+        type: MSG.SYNC_CHUNK,
+        body: { channel, msgs, has_more: hasMore, last_seq: lastSeq },
+      }),
+    );
+  }
+
+  #onReadMark(client, env) {
+    const body = env.body ?? {};
+    const channel = typeof body.channel === 'string' ? body.channel : '';
+    const seq = Number.isSafeInteger(body.seq) ? body.seq : 0;
+    if (!channel) return;
+    this.#store.setCursor(client.userId, channel, seq);
+  }
+
+  #onTyping(client, env) {
+    const body = env.body ?? {};
+    const channel = typeof body.channel === 'string' ? body.channel : '';
+    if (!channel || !this.#store.isMember(channel, client.userId)) return;
+
+    const out = makeEnvelope({
+      type: MSG.TYPING,
+      from: client.userId,
+      to: channel,
+      body: { channel, user: client.userId },
+    });
+    for (const c of this.#clients) {
+      if (c.state !== STATE.AUTHED || c.closed) continue;
+      if (c.userId === client.userId) continue;
+      if (c.channels.has(channel)) this.#send(c, out);
+    }
+  }
+
+  // =========================================================================
+  // 私聊频道
+  // =========================================================================
+
+  #ensureDm(channelId, a, b) {
+    let ch = this.#store.getChannel(channelId);
+    if (!ch) {
+      ch = this.#store.createChannel({ id: channelId, name: '私聊', kind: 'dm' });
+      this.#store.addMember(channelId, a);
+      this.#store.addMember(channelId, b);
+      this.#log.info(`[hub] 创建私聊频道 ${channelId}`);
+    }
+    for (const c of this.#clients) {
+      if (c.userId === a || c.userId === b) c.channels.add(channelId);
+    }
+    return ch;
+  }
+
+  // =========================================================================
+  // 广播
+  // =========================================================================
+
+  #deliverToChannel(channel, env) {
+    for (const c of this.#clients) {
+      if (c.state !== STATE.AUTHED || c.closed) continue;
+      if (c.channels.has(channel)) this.#send(c, env);
+    }
+  }
+
+  #broadcastPresence() {
+    /** @type {{id:string,name:string,online:boolean}[]} */
+    const users = [];
+    for (const c of this.#clients) {
+      if (c.state === STATE.AUTHED && !c.closed) {
+        users.push({ id: c.userId, name: c.name, online: true });
+      }
+    }
+    const env = makeEnvelope({ type: MSG.PRESENCE, body: { users } });
+    for (const c of this.#clients) {
+      if (c.state === STATE.AUTHED && !c.closed) this.#send(c, env);
+    }
+  }
+
+  // =========================================================================
+  // 心跳
+  // =========================================================================
+
+  #sweep() {
+    const now = Date.now();
+    for (const c of [...this.#clients]) {
+      if (c.closed) continue;
+      if (now - c.lastFrameAt > this.#deadTimeoutMs) {
+        this.#log.warn(`[hub] 心跳超时: ${c.userId ?? c.id.slice(0, 8)}`);
+        this.#fail(c, ERR.SERVER_ERROR, 'heartbeat timeout');
+      }
+    }
+  }
+
+  // =========================================================================
+  // 发送与关闭
+  // =========================================================================
+
+  /** @returns {boolean} 是否写出成功 */
+  #send(client, env) {
+    if (client.closed || !client.socket.writable) return false;
+    try {
+      client.socket.write(encodeFrame(env));
+      return true;
+    } catch (err) {
+      this.#log.error(`[hub] 写出失败: ${err.message}`);
+      return false;
+    }
+  }
+
+  #sendError(client, code, message, ref = null) {
+    this.#send(client, makeError(code, message, ref));
+  }
+
+  /** 发错误帧并关闭连接 */
+  #fail(client, code, message) {
+    if (client.closed) return;
+    this.#send(client, makeError(code, message));
+    this.#closeClient(client, `fail:${code}`);
+  }
+
+  #drop(client, reason) {
+    if (client.closed) return;
+    this.#closeClient(client, reason);
+  }
+
+  #closeClient(client, reason) {
+    if (client.closed) return;
+    client.closed = true;
+    this.#clients.delete(client);
+
+    try {
+      client.socket.end();
+    } catch {
+      /* ignore */
+    }
+    const t = setTimeout(() => {
+      try {
+        client.socket.destroy();
+      } catch {
+        /* ignore */
+      }
+    }, 100);
+    t.unref?.();
+
+    if (client.userId) {
+      this.#log.info(`[hub] - ${client.userId} (${reason})`);
+      this.#broadcastPresence();
+    } else {
+      this.#log.info(`[hub] - ${client.id.slice(0, 8)} (${reason})`);
+    }
+  }
+}
+
+// ===========================================================================
+// CLI 入口
+// ===========================================================================
+
+function parseArgs(argv) {
+  /** @type {Record<string,string>} */
+  const out = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (!a.startsWith('--')) continue;
+    const key = a.slice(2);
+    const next = argv[i + 1];
+    if (next && !next.startsWith('--')) {
+      out[key] = next;
+      i++;
+    } else {
+      out[key] = 'true';
+    }
+  }
+  return out;
+}
+
+function randomInvite() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let s = '';
+  for (let i = 0; i < 6; i++) s += alphabet[Math.floor(Math.random() * alphabet.length)];
+  return s;
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const port = Number(args.port ?? process.env.TYCHAT_PORT ?? DEFAULT_PORT);
+  const dbPath = args.db ?? process.env.TYCHAT_DB ?? 'tychat.db';
+  const invite = (args.invite ?? process.env.TYCHAT_INVITE ?? randomInvite()).toUpperCase();
+  const name = args.name ?? process.env.TYCHAT_SERVER_NAME ?? 'TYChat Hub';
+
+  const store = new Store(dbPath);
+  const hub = new Hub({ store, invite, serverName: name, port });
+
+  await hub.start();
+
+  const discovery = new Discovery({
+    port: Number(args.discoveryPort ?? process.env.TYCHAT_DISCOVERY_PORT ?? DISCOVERY_PORT),
+    getInfo: () => ({
+      id: hub.serverId,
+      port: hub.port,
+      name: hub.serverName,
+      users: hub.onlineCount,
+      ver: '0.1.0',
+      proto: PROTOCOL_VERSION,
+    }),
+  });
+  await discovery.start();
+
+  const line = '='.repeat(56);
+  console.log(line);
+  console.log(`  TYChat Hub  ·  ${name}`);
+  console.log(line);
+  console.log(`  监听端口 : ${hub.port}`);
+  console.log(`  发现端口 : ${discovery.port} (UDP)`);
+  console.log(`  邀请码   : ${invite}`);
+  console.log(`  数据库   : ${dbPath}`);
+  console.log(`  历史消息 : ${store.maxSeq()} 条`);
+  console.log(line);
+  console.log('  按 Ctrl+C 停止');
+  console.log('');
+
+  let closing = false;
+  const shutdown = async (sig) => {
+    if (closing) return;
+    closing = true;
+    console.log(`\n收到 ${sig}，正在关闭 ...`);
+    await discovery.stop();
+    await hub.close();
+    store.close();
+    process.exit(0);
+  };
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+}
+
+const isCli = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isCli) {
+  main().catch((err) => {
+    console.error('启动失败:', err);
+    process.exit(1);
+  });
+}
