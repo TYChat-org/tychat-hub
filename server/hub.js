@@ -695,34 +695,52 @@ async function main() {
   const invite = (args.invite ?? process.env.TYCHAT_INVITE ?? randomInvite()).toUpperCase();
   const name = args.name ?? process.env.TYCHAT_SERVER_NAME ?? 'TYChat Hub';
 
+  // --private：不响应 UDP 广播发现，只能通过 IP 直连进入
+  const isPrivate =
+    String(args.private ?? process.env.TYCHAT_PRIVATE ?? '').toLowerCase() === 'true' ||
+    String(args.private ?? process.env.TYCHAT_PRIVATE ?? '') === '1';
+
   const store = new Store(dbPath);
   const hub = new Hub({ store, invite, serverName: name, port, bind });
 
   await hub.start();
 
-  const discovery = new Discovery({
-    port: Number(args.discoveryPort ?? process.env.TYCHAT_DISCOVERY_PORT ?? DISCOVERY_PORT),
-    getInfo: () => ({
-      id: hub.serverId,
-      port: hub.port,
-      name: hub.serverName,
-      users: hub.onlineCount,
-      ver: '0.1.0',
-      proto: PROTOCOL_VERSION,
-    }),
-  });
-  await discovery.start();
+  /** @type {Discovery|null} */
+  let discovery = null;
+  if (!isPrivate) {
+    discovery = new Discovery({
+      port: Number(args.discoveryPort ?? process.env.TYCHAT_DISCOVERY_PORT ?? DISCOVERY_PORT),
+      getInfo: () => ({
+        id: hub.serverId,
+        port: hub.port,
+        name: hub.serverName,
+        users: hub.onlineCount,
+        ver: '0.1.0',
+        proto: PROTOCOL_VERSION,
+      }),
+    });
+    await discovery.start();
+  }
 
   const line = '='.repeat(56);
   console.log(line);
   console.log(`  TYChat Hub  ·  ${name}`);
   console.log(line);
   console.log(`  监听地址 : ${bind}:${hub.port}`);
-  console.log(`  发现端口 : ${discovery.port} (UDP)`);
+  console.log(
+    discovery
+      ? `  发现服务 : 开启（UDP ${discovery.port}，同网段可自动搜到）`
+      : '  发现服务 : 已关闭（私有模式，只能 IP 直连）',
+  );
   console.log(`  邀请码   : ${invite}`);
   console.log(`  数据库   : ${dbPath}`);
   console.log(`  历史消息 : ${store.maxSeq()} 条`);
   console.log(line);
+  if (!discovery) {
+    console.log('  私有模式：客户端「自动发现」搜不到本服务器，');
+    console.log('            请让对方在登录面板手动填写上面的 IP 与端口。');
+    console.log('');
+  }
   console.log('  按 Ctrl+C 停止');
   console.log('');
 
@@ -731,7 +749,7 @@ async function main() {
     if (closing) return;
     closing = true;
     console.log(`\n收到 ${sig}，正在关闭 ...`);
-    await discovery.stop();
+    if (discovery) await discovery.stop();
     await hub.close();
     store.close();
     process.exit(0);
