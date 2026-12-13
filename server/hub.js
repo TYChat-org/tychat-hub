@@ -66,6 +66,7 @@ export class Hub {
   #serverName;
   #serverId;
   #port;
+  #bind;
   #deadTimeoutMs;
   #sweeper = null;
   #log;
@@ -79,6 +80,7 @@ export class Hub {
    * @param {string} opts.invite 邀请码（不区分大小写）
    * @param {string} [opts.serverName]
    * @param {number} [opts.port] 0 表示随机端口
+   * @param {string} [opts.bind] 监听地址，默认 0.0.0.0（所有网卡）
    * @param {number} [opts.deadTimeoutMs]
    * @param {{info:Function,warn:Function,error:Function}} [opts.logger]
    */
@@ -87,6 +89,7 @@ export class Hub {
     invite,
     serverName = 'TYChat Hub',
     port = DEFAULT_PORT,
+    bind = '0.0.0.0',
     deadTimeoutMs = DEAD_TIMEOUT_MS,
     logger = console,
   } = {}) {
@@ -98,6 +101,7 @@ export class Hub {
     this.#serverName = serverName;
     this.#serverId = `srv_${uuidv7().slice(0, 8)}`;
     this.#port = port;
+    this.#bind = bind;
     this.#deadTimeoutMs = deadTimeoutMs;
     this.#log = logger;
   }
@@ -151,7 +155,7 @@ export class Hub {
       };
       this.#server.once('error', onError);
       this.#server.once('listening', onListening);
-      this.#server.listen(this.#port, '0.0.0.0');
+      this.#server.listen(this.#port, this.#bind);
     });
 
     this.#port = /** @type {import('node:net').AddressInfo} */ (this.#server.address()).port;
@@ -160,7 +164,7 @@ export class Hub {
     this.#sweeper = setInterval(() => this.#sweep(), sweepMs);
     this.#sweeper.unref?.();
 
-    this.#log.info(`[hub] 监听 0.0.0.0:${this.#port}  (${this.#serverName}, ${this.#serverId})`);
+    this.#log.info(`[hub] 监听 ${this.#bind}:${this.#port}  (${this.#serverName}, ${this.#serverId})`);
     return this.#port;
   }
 
@@ -686,12 +690,13 @@ function randomInvite() {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const port = Number(args.port ?? process.env.TYCHAT_PORT ?? DEFAULT_PORT);
+  const bind = args.bind ?? process.env.TYCHAT_BIND ?? '0.0.0.0';
   const dbPath = args.db ?? process.env.TYCHAT_DB ?? 'tychat.db';
   const invite = (args.invite ?? process.env.TYCHAT_INVITE ?? randomInvite()).toUpperCase();
   const name = args.name ?? process.env.TYCHAT_SERVER_NAME ?? 'TYChat Hub';
 
   const store = new Store(dbPath);
-  const hub = new Hub({ store, invite, serverName: name, port });
+  const hub = new Hub({ store, invite, serverName: name, port, bind });
 
   await hub.start();
 
@@ -712,7 +717,7 @@ async function main() {
   console.log(line);
   console.log(`  TYChat Hub  ·  ${name}`);
   console.log(line);
-  console.log(`  监听端口 : ${hub.port}`);
+  console.log(`  监听地址 : ${bind}:${hub.port}`);
   console.log(`  发现端口 : ${discovery.port} (UDP)`);
   console.log(`  邀请码   : ${invite}`);
   console.log(`  数据库   : ${dbPath}`);
