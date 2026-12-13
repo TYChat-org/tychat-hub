@@ -11,6 +11,7 @@
  */
 
 import net from 'node:net';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import {
@@ -25,6 +26,7 @@ import {
 } from './constants.js';
 import { FrameDecoder, encodeFrame, ProtocolError } from './frame.js';
 import { Discovery } from './discovery.js';
+import { FileService, DEFAULT_FILE_DIR } from './files.js';
 import {
   dmChannelId,
   isChannelTarget,
@@ -68,6 +70,7 @@ export class Hub {
   #port;
   #bind;
   #deadTimeoutMs;
+  #fileService = null;
   #sweeper = null;
   #log;
 
@@ -91,6 +94,7 @@ export class Hub {
     port = DEFAULT_PORT,
     bind = '0.0.0.0',
     deadTimeoutMs = DEAD_TIMEOUT_MS,
+    fileService = null,
     logger = console,
   } = {}) {
     if (!store) throw new Error('Hub 需要 store');
@@ -103,6 +107,7 @@ export class Hub {
     this.#port = port;
     this.#bind = bind;
     this.#deadTimeoutMs = deadTimeoutMs;
+    this.#fileService = fileService;
     this.#log = logger;
   }
 
@@ -127,6 +132,16 @@ export class Hub {
   }
 
   /** 在线用户数（已鉴权） */
+  /** 文件服务端口（未启用时为 0） */
+  get filePort() {
+    return this.#fileService ? this.#fileService.port : 0;
+  }
+
+  /** 单文件大小上限（字节） */
+  get maxFileSize() {
+    return this.#fileService ? this.#fileService.maxSize : 0;
+  }
+
   get onlineCount() {
     let n = 0;
     for (const c of this.#clients) if (c.state === STATE.AUTHED) n++;
@@ -205,6 +220,7 @@ export class Hub {
       userId: null,
       name: '匿名',
       pubkey: null,
+      fileToken: null,
       channels: new Set(),
       lastFrameAt: Date.now(),
       connectedAt: Date.now(),
@@ -377,6 +393,13 @@ export class Hub {
 
     this.#log.info(`[hub] ✓ ${user.id} (${user.name}) 已登录`);
 
+    // 文件服务令牌：绑定本次连接，断开即失效
+    let fileToken = null;
+    if (this.#fileService) {
+      fileToken = this.#fileService.issueToken(user.id);
+      client.fileToken = fileToken;
+    }
+
     this.#send(
       client,
       makeEnvelope({
@@ -386,6 +409,9 @@ export class Hub {
           name: user.name,
           max_seq: this.#store.maxSeq(),
           channels: this.#store.listUserChannels(user.id),
+          file_port: this.filePort,
+          file_token: fileToken,
+          max_file_size: this.maxFileSize,
         },
       }),
     );
@@ -400,18 +426,45 @@ export class Hub {
   #onChatSend(client, env) {
     const body = env.body ?? {};
     const kind = typeof body.kind === 'string' ? body.kind : 'text';
-    if (kind !== 'text') {
-      this.#sendError(client, ERR.BAD_FRAME, `不支持的消息类型: ${kind}`, env.id);
-      return;
-    }
 
-    const text = typeof body.text === 'string' ? body.text : '';
-    if (text.length === 0) {
-      this.#sendError(client, ERR.BAD_FRAME, '消息内容为空', env.id);
-      return;
-    }
-    if (text.length > MAX_TEXT_LEN) {
-      this.#sendError(client, ERR.PAYLOAD_TOO_LARGE, `消息超过 ${MAX_TEXT_LEN} 字符`, env.id);
+    /** @type {{kind:string, text?:string, file?:object}} */
+    let storedBody;
+
+    if (kind === 'text') {
+      const text = typeof body.text === 'string' ? body.text : '';
+      if (text.length === 0) {
+        this.#sendError(client, ERR.BAD_FRAME, '消息内容为空', env.id);
+        return;
+      }
+      if (text.length > MAX_TEXT_LEN) {
+        this.#sendError(client, ERR.PAYLOAD_TOO_LARGE, `消息超过 ${MAX_TEXT_LEN} 字符`, env.id);
+        return;
+      }
+      storedBody = { kind, text };
+    } else if (kind === 'file') {
+      const f = body.file;
+      if (!f || typeof f !== 'object' || typeof f.id !== 'string' || f.id.length === 0) {
+        this.#sendError(client, ERR.BAD_FRAME, '文件消息缺少 file.id', env.id);
+        return;
+      }
+      // 文件必须真实存在于本服务器
+      const record = this.#store.getFile(f.id);
+      if (!record) {
+        this.#sendError(client, ERR.NOT_FOUND, `文件不存在: ${f.id}`, env.id);
+        return;
+      }
+      storedBody = {
+        kind,
+        file: {
+          id: record.id,
+          name: record.name,
+          size: record.size,
+          mime: record.mime ?? 'application/octet-stream',
+          sha256: record.sha256 ?? '',
+        },
+      };
+    } else {
+      this.#sendError(client, ERR.BAD_FRAME, `不支持的消息类型: ${kind}`, env.id);
       return;
     }
 
@@ -458,7 +511,7 @@ export class Hub {
         sender: client.userId,
         ts: env.ts,
         kind,
-        body: { kind, text },
+        body: storedBody,
         replyTo: typeof body.reply_to === 'string' ? body.reply_to : null,
       });
     } catch (err) {
@@ -649,6 +702,11 @@ export class Hub {
     }, 100);
     t.unref?.();
 
+    if (client.fileToken && this.#fileService) {
+      this.#fileService.revokeToken(client.fileToken);
+      client.fileToken = null;
+    }
+
     if (client.userId) {
       this.#log.info(`[hub] - ${client.userId} (${reason})`);
       this.#broadcastPresence();
@@ -701,9 +759,21 @@ async function main() {
     String(args.private ?? process.env.TYCHAT_PRIVATE ?? '') === '1';
 
   const store = new Store(dbPath);
-  const hub = new Hub({ store, invite, serverName: name, port, bind });
+
+  // 文件服务：与聊天同进程，独立 HTTP 端口（默认主端口 + 1）
+  const fileDir = join(dirname(dbPath), DEFAULT_FILE_DIR);
+  const fileService = new FileService({
+    store,
+    dir: fileDir,
+    maxSize: Number(args.maxFileSize ?? 200 * 1024 * 1024),
+  });
+
+  const hub = new Hub({ store, invite, serverName: name, port, bind, fileService });
 
   await hub.start();
+
+  const httpPort = Number(args.httpPort ?? hub.port + 1);
+  await fileService.start(httpPort);
 
   /** @type {Discovery|null} */
   let discovery = null;
@@ -727,6 +797,7 @@ async function main() {
   console.log(`  TYChat Hub  ·  ${name}`);
   console.log(line);
   console.log(`  监听地址 : ${bind}:${hub.port}`);
+  console.log(`  文件服务 : HTTP ${fileService.port}（上限 ${Math.round(fileService.maxSize / 1024 / 1024)} MB）`);
   console.log(
     discovery
       ? `  发现服务 : 开启（UDP ${discovery.port}，同网段可自动搜到）`
@@ -750,6 +821,7 @@ async function main() {
     closing = true;
     console.log(`\n收到 ${sig}，正在关闭 ...`);
     if (discovery) await discovery.stop();
+    await fileService.stop();
     await hub.close();
     store.close();
     process.exit(0);

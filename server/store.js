@@ -12,7 +12,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { MSG, SYNC_BATCH_LIMIT, SYNC_BATCH_MAX } from './constants.js';
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const DEFAULT_CHANNEL = '#general';
 
 const DDL = `
@@ -63,6 +63,17 @@ CREATE TABLE IF NOT EXISTS cursors (
   last_read_seq INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (user, channel)
 );
+
+CREATE TABLE IF NOT EXISTS files (
+  id         TEXT    PRIMARY KEY,
+  name       TEXT    NOT NULL,
+  size       INTEGER NOT NULL,
+  mime       TEXT,
+  sha256     TEXT,
+  owner      TEXT    NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_files_owner ON files(owner);
 `;
 
 export class Store {
@@ -276,6 +287,30 @@ export class Store {
   }
 
   // =========================================================================
+  // 文件
+  // =========================================================================
+
+  /**
+   * @param {{id:string,name:string,size:number,mime?:string,sha256?:string,owner:string}} f
+   */
+  addFile({ id, name, size, mime = null, sha256 = null, owner, createdAt = Date.now() }) {
+    this.#s.insertFile.run(id, name, size, mime, sha256, owner, createdAt);
+    return this.getFile(id);
+  }
+
+  getFile(id) {
+    return this.#plain(this.#s.getFile.get(id));
+  }
+
+  listFilesByOwner(owner) {
+    return this.#s.listFilesByOwner.all(owner).map((r) => this.#plain(r));
+  }
+
+  removeFile(id) {
+    this.#s.deleteFile.run(id);
+  }
+
+  // =========================================================================
   // 内部
   // =========================================================================
 
@@ -313,7 +348,23 @@ export class Store {
 
     this.#db.exec('BEGIN');
     try {
-      if (version < 1) this.#db.exec(DDL);
+      if (version < 1) {
+        this.#db.exec(DDL);
+      } else if (version < 2) {
+        // 老库升级：只补 files 表
+        this.#db.exec(`
+          CREATE TABLE IF NOT EXISTS files (
+            id         TEXT    PRIMARY KEY,
+            name       TEXT    NOT NULL,
+            size       INTEGER NOT NULL,
+            mime       TEXT,
+            sha256     TEXT,
+            owner      TEXT    NOT NULL,
+            created_at INTEGER NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_files_owner ON files(owner);
+        `);
+      }
       this.#db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       this.#db.exec('COMMIT');
     } catch (err) {
@@ -379,6 +430,14 @@ export class Store {
           last_read_seq = MAX(cursors.last_read_seq, excluded.last_read_seq)
       `),
       getCursor: db.prepare('SELECT * FROM cursors WHERE user = ? AND channel = ?'),
+
+      insertFile: db.prepare(`
+        INSERT INTO files(id, name, size, mime, sha256, owner, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `),
+      getFile: db.prepare('SELECT * FROM files WHERE id = ?'),
+      listFilesByOwner: db.prepare('SELECT * FROM files WHERE owner = ? ORDER BY created_at DESC'),
+      deleteFile: db.prepare('DELETE FROM files WHERE id = ?'),
     };
   }
 

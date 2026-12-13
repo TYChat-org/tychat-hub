@@ -1,8 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+
+// 注意：不用 os.tmpdir()——受限环境里系统 TEMP 可能只读，统一放到工作区内
+function makeTempDir(prefix) {
+  const base = join(process.cwd(), 'build', 'tmp');
+  mkdirSync(base, { recursive: true });
+  return mkdtempSync(join(base, prefix));
+}
 
 import { Store, DEFAULT_CHANNEL } from '../store.js';
 
@@ -293,7 +299,7 @@ test('未设置过 cursor 返回 0', () => {
 // ---------------------------------------------------------------------------
 
 test('文件库关闭重开后数据仍在', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tychat-store-'));
+  const dir = makeTempDir('tychat-store-');
   const path = join(dir, 'test.db');
 
   try {
@@ -316,7 +322,7 @@ test('文件库关闭重开后数据仍在', () => {
 });
 
 test('文件库重启后 seq 继续递增，不重置', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'tychat-seq-'));
+  const dir = makeTempDir('tychat-seq-');
   const path = join(dir, 'seq.db');
 
   try {
