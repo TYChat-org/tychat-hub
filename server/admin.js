@@ -21,6 +21,9 @@ const HELP = `
   invite                显示当前邀请码
   invite new            重新生成邀请码（只影响新连接）
   kick <名字|ID>        断开某个在线用户（支持前缀匹配）
+  ban <IP|名字>         封禁：踢下线并拒绝该 IP 再次连接
+  unban <IP|名字>       解除封禁
+  bans                  列出已封禁的 IP
   msg <频道> <文本>     以系统身份发一条消息（频道省略时发到 #general）
   stats                 运行统计（消息总数、用户数、频道数）
   stop / quit           优雅停止服务端
@@ -117,6 +120,37 @@ export function runAdminCommand(hub, line, { onStop } = {}) {
       const kicked = hub.kick(rest);
       if (kicked.length === 0) return `没有找到在线用户：${rest}`;
       return `已断开：${kicked.join('、')}`;
+    }
+
+    case 'ban': {
+      if (!rest) return '用法：ban <IP 或用户名>';
+      const r = hub.ban(rest);
+      if (!r) return `没有找到：${rest}（既不是在线用户，也不像 IP）`;
+
+      const kicked = r.kicked.length > 0 ? `，已断开 ${r.kicked.join('、')}` : '';
+      const by = r.byName ? `（标识：${rest}）` : '';
+      return `已封禁 ${r.ip}${by}${kicked}。对方下次连接会被直接拒绝。`;
+    }
+
+    case 'unban': {
+      if (!rest) return '用法：unban <IP 或用户名>';
+      const r = hub.unban(rest);
+      if (!r) return `没有找到与「${rest}」对应的 IP`;
+      return r.removed
+        ? `已解封 ${r.ip}`
+        : `${r.ip} 本来就不在封禁列表里`;
+    }
+
+    case 'bans':
+    case 'banlist': {
+      const list = hub.listBans();
+      if (list.length === 0) return '当前没有封禁记录。';
+
+      const lines = [`已封禁的 IP（${list.length}）：`];
+      for (const b of list) {
+        lines.push(`  ${b.ip.padEnd(18)} ${b.name || '（未识别用户）'}`);
+      }
+      return lines.join('\n');
     }
 
     case 'msg': {

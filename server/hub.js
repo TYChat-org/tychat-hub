@@ -11,6 +11,7 @@
  */
 
 import net from 'node:net';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -77,6 +78,12 @@ export class Hub {
   /** 启动时间戳，用于统计运行时长 */
   #startedAt = 0;
 
+  /** 已封禁的 IP（可选持久化到 banFile） */
+  #bannedIps = new Set();
+  /** userId → { name, ip }，用于按用户名解封 */
+  #userIps = new Map();
+  #banFile = '';
+
   /** @type {Set<Client>} */
   #clients = new Set();
 
@@ -89,6 +96,7 @@ export class Hub {
    * @param {string} [opts.bind] 监听地址，默认 0.0.0.0（所有网卡）
    * @param {number} [opts.deadTimeoutMs]
    * @param {{info:Function,warn:Function,error:Function}} [opts.logger]
+   * @param {string} [opts.banFile] 封禁列表持久化路径（空表示只存内存）
    */
   constructor({
     store,
@@ -99,6 +107,7 @@ export class Hub {
     deadTimeoutMs = DEAD_TIMEOUT_MS,
     fileService = null,
     logger = console,
+    banFile = '',
   } = {}) {
     if (!store) throw new Error('Hub 需要 store');
     if (!invite) throw new Error('Hub 需要 invite');
@@ -112,6 +121,8 @@ export class Hub {
     this.#deadTimeoutMs = deadTimeoutMs;
     this.#fileService = fileService;
     this.#log = logger;
+    this.#banFile = banFile;
+    this.#loadBans();
   }
 
   get port() {
@@ -258,6 +269,137 @@ export class Hub {
     return this.setInvite(s);
   }
 
+  // ---- 封禁 ----
+
+  /** 规范化 IPv4 / IPv6 映射地址 */
+  static normalizeIp(ip) {
+    const s = String(ip ?? '');
+    return s.startsWith('::ffff:') ? s.slice(7) : s;
+  }
+
+  /** 某 IP 是否被封禁 */
+  isBanned(ip) {
+    return this.#bannedIps.has(Hub.normalizeIp(ip));
+  }
+
+  /** 当前封禁的 IP 列表（附带识别到的用户名） */
+  listBans() {
+    const out = [];
+    for (const ip of this.#bannedIps) {
+      let name = '';
+      for (const rec of this.#userIps.values()) {
+        if (rec.ip === ip) {
+          name = rec.name;
+          break;
+        }
+      }
+      out.push({ ip, name });
+    }
+    return out;
+  }
+
+  /**
+   * 封禁。key 可以是 IP、在线用户名/用户ID，或曾经登录过的用户名。
+   * @returns {{ip:string, kicked:string[], byName:boolean}|null}
+   */
+  ban(key) {
+    const raw = String(key ?? '').trim();
+    if (!raw) return null;
+
+    let ip = '';
+    let byName = false;
+    const kicked = [];
+
+    const online = this.findClients(raw);
+    if (online.length > 0) {
+      ip = online[0].ip;
+      byName = true;
+    } else if (this.#looksLikeIp(raw)) {
+      ip = Hub.normalizeIp(raw);
+    } else {
+      for (const rec of this.#userIps.values()) {
+        if (rec.name.toLowerCase() === raw.toLowerCase()) {
+          ip = rec.ip;
+          byName = true;
+          break;
+        }
+      }
+    }
+
+    if (!ip) return null;
+
+    this.#bannedIps.add(ip);
+
+    // 把该 IP 上的所有连接踢掉
+    for (const c of [...this.#clients]) {
+      if (Hub.normalizeIp(c.ip) !== ip) continue;
+      if (!kicked.includes(c.name)) kicked.push(c.name);
+      this.#fail(c, ERR.FORBIDDEN, '你已被管理员封禁');
+    }
+
+    this.#saveBans();
+    this.#log.warn(`[hub] 封禁 ${ip}${byName ? `（标识：${raw}）` : ''}`);
+    return { ip, kicked, byName };
+  }
+
+  /**
+   * 解封。key 可以是 IP 或用户名。
+   * @returns {{ip:string, removed:boolean}|null}
+   */
+  unban(key) {
+    const raw = String(key ?? '').trim();
+    if (!raw) return null;
+
+    let ip = '';
+    if (this.#looksLikeIp(raw)) {
+      ip = Hub.normalizeIp(raw);
+    } else {
+      for (const rec of this.#userIps.values()) {
+        if (rec.name.toLowerCase() === raw.toLowerCase()) {
+          ip = rec.ip;
+          break;
+        }
+      }
+    }
+    if (!ip) return null;
+
+    const removed = this.#bannedIps.delete(ip);
+    this.#saveBans();
+    if (removed) this.#log.info(`[hub] 解封 ${ip}`);
+    return { ip, removed };
+  }
+
+  #looksLikeIp(s) {
+    return /^\d{1,3}(\.\d{1,3}){3}$/.test(s) || (/^[0-9a-f:]+$/i.test(s) && s.includes(':'));
+  }
+
+  #loadBans() {
+    if (!this.#banFile) return;
+    try {
+      if (!existsSync(this.#banFile)) return;
+      const arr = JSON.parse(readFileSync(this.#banFile, 'utf8'));
+      if (Array.isArray(arr)) {
+        for (const ip of arr) {
+          if (typeof ip === 'string' && ip) this.#bannedIps.add(Hub.normalizeIp(ip));
+        }
+      }
+      if (this.#bannedIps.size > 0) {
+        this.#log.info(`[hub] 已加载 ${this.#bannedIps.size} 条封禁记录`);
+      }
+    } catch (err) {
+      this.#log.warn(`[hub] 读取封禁列表失败: ${err.message}`);
+    }
+  }
+
+  #saveBans() {
+    if (!this.#banFile) return;
+    try {
+      writeFileSync(this.#banFile, JSON.stringify([...this.#bannedIps], null, 2), 'utf8');
+    } catch (err) {
+      this.#log.warn(`[hub] 保存封禁列表失败: ${err.message}`);
+    }
+  }
+
   /** 运行统计 */
   stats() {
     const users = this.#store.listUsers();
@@ -342,10 +484,26 @@ export class Hub {
   #accept(socket) {
     socket.setNoDelay(true);
 
+    const ip = Hub.normalizeIp(socket.remoteAddress);
+
+    // 封禁检查：收下连接但立刻回错误帧再关闭，避免客户端无限重连
+    if (this.isBanned(ip)) {
+      this.#log.warn(`[hub] 拒绝已封禁 IP: ${ip}`);
+      try {
+        socket.write(encodeFrame(makeError(ERR.FORBIDDEN, '该 IP 已被服务器封禁')));
+      } catch {
+        /* ignore */
+      }
+      socket.end();
+      setTimeout(() => socket.destroy(), 500).unref?.();
+      return;
+    }
+
     /** @type {Client} */
     const client = {
       id: uuidv7(),
       socket,
+      ip,
       decoder: new FrameDecoder(),
       state: STATE.NEW,
       userId: null,
@@ -521,6 +679,9 @@ export class Hub {
     client.name = user.name;
     client.state = STATE.AUTHED;
     client.channels = new Set(this.#store.listUserChannels(user.id).map((c) => c.id));
+
+    // 记录用户与 IP 的对应关系，封禁/解封时可以按用户名定位
+    this.#userIps.set(user.id, { name: user.name, ip: client.ip });
 
     this.#log.info(`[hub] ✓ ${user.id} (${user.name}) 已登录`);
 
@@ -899,7 +1060,15 @@ async function main() {
     maxSize: Number(args.maxFileSize ?? 200 * 1024 * 1024),
   });
 
-  const hub = new Hub({ store, invite, serverName: name, port, bind, fileService });
+  const hub = new Hub({
+    store,
+    invite,
+    serverName: name,
+    port,
+    bind,
+    fileService,
+    banFile: join(dirname(dbPath), 'bans.json'),
+  });
 
   await hub.start();
 

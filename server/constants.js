@@ -44,6 +44,7 @@ export const ERR = Object.freeze({
   PAYLOAD_TOO_LARGE: 1007,
   NAME_TAKEN: 1008,
   SERVER_ERROR: 1009,
+  FORBIDDEN: 1010,
 });
 
 /** 这些错误码发出后服务端必须断开连接 */
