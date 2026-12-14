@@ -8,8 +8,8 @@
  *  - node:sqlite 返回的行是 null-prototype 对象，统一转成普通对象再对外暴露
  */
 
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { MSG, SYNC_BATCH_LIMIT, SYNC_BATCH_MAX } from './constants.js';
@@ -89,19 +89,45 @@ export class Store {
    */
   constructor(path = ':memory:') {
     // SQLite 不会自动创建父目录，目录缺失时会报
-    // "unable to open database file"（errcode 14），这里先补上。
+    // "unable to open database file"（errcode 14），这里补目录并做可写自检。
     if (path !== ':memory:') {
-      const dir = dirname(path);
-      if (dir && dir !== '.' && dir !== path) {
-        try {
-          mkdirSync(dir, { recursive: true });
-        } catch (err) {
-          throw new Error(`无法创建数据库目录 ${dir}：${err.message}`);
-        }
+      // 粘贴路径时经常带引号/空格，先清理
+      path = String(path).trim().replace(/^["']|["']$/g, '');
+
+      // 统一转绝对路径：相对路径会落到 node 的 cwd，而 cwd 可能是只读的插件目录
+      const abs = resolve(path);
+      const dir = dirname(abs);
+
+      try {
+        mkdirSync(dir, { recursive: true });
+      } catch (err) {
+        throw new Error(`无法创建数据库目录「${dir}」：${err.message}`);
       }
+
+      // 目录存在 ≠ 可写：用探针文件确认（Windows 上 ACL/只读很常见）
+      const probe = `${dir}/.tychat-write-probe`;
+      try {
+        writeFileSync(probe, 'x');
+        unlinkSync(probe);
+      } catch (err) {
+        throw new Error(
+          `数据库目录不可写：「${dir}」（${err.code || err.message}）。` +
+            `数据库文件：${abs}；当前工作目录：${process.cwd()}`,
+        );
+      }
+
+      path = abs;
     }
 
-    this.#db = new DatabaseSync(path);
+    try {
+      this.#db = new DatabaseSync(path);
+    } catch (err) {
+      throw new Error(
+        `无法打开数据库「${path}」：${err.message}` +
+          `（errcode ${err.errcode ?? '?'}；目录存在=${existsSync(dirname(resolve(path)))}；` +
+          `cwd=${process.cwd()}）`,
+      );
+    }
     this.#db.exec('PRAGMA journal_mode = WAL');
     this.#db.exec('PRAGMA busy_timeout = 5000');
     this.#db.exec('PRAGMA synchronous = NORMAL');
