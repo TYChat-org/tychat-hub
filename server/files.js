@@ -18,6 +18,45 @@ import { join } from 'node:path';
 export const DEFAULT_MAX_FILE_SIZE = 200 * 1024 * 1024; // 200 MiB
 export const DEFAULT_FILE_DIR = 'files';
 
+/**
+ * 解析单段 Range。
+ *
+ * @returns {null}    没有 Range / 多段 / 格式怪异 —— 视为要整个文件（200）
+ *          {start,end} 合法区间（206）
+ *          false      起点越界 —— 回 416，客户端据此丢弃本地残片重下
+ */
+function parseRange(header, size) {
+  if (!header || size <= 0) return null;
+
+  // 只支持单段；多段（bytes=0-1,3-4）按"不支持"处理，回退整文件
+  const m = /^bytes=(\d*)-(\d*)$/.exec(String(header).trim());
+  if (!m) return null;
+
+  const rawStart = m[1];
+  const rawEnd = m[2];
+  if (rawStart === '' && rawEnd === '') return null;
+
+  let start;
+  let end;
+
+  if (rawStart === '') {
+    // bytes=-500：最后 500 字节
+    const suffix = Number(rawEnd);
+    if (!Number.isFinite(suffix) || suffix <= 0) return null;
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number(rawStart);
+    end = rawEnd === '' ? size - 1 : Number(rawEnd);
+  }
+
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+  if (start >= size) return false; // 416
+  if (end >= size) end = size - 1;
+  if (end < start) return false;
+  return { start, end };
+}
+
 export class FileService {
   #server = null;
   #store;
@@ -279,12 +318,42 @@ export class FileService {
     }
 
     const encoded = encodeURIComponent(meta.name);
-    res.writeHead(200, {
+    const size = st.size;
+    const range = parseRange(req.headers.range, size);
+
+    // 起点越界（本地残片比文件还大，通常是文件被换过）：
+    // 回 416 并告知真实大小，客户端丢弃残片重下
+    if (range === false) {
+      res.writeHead(416, {
+        'Content-Range': `bytes */${size}`,
+        'Accept-Ranges': 'bytes',
+      });
+      res.end();
+      return;
+    }
+
+    const baseHeaders = {
       'Content-Type': meta.mime || 'application/octet-stream',
-      'Content-Length': st.size,
+      'Accept-Ranges': 'bytes',
       'Content-Disposition': `attachment; filename*=UTF-8''${encoded}`,
       'X-TyChat-Sha256': meta.sha256 ?? '',
-    });
+    };
+
+    if (range) {
+      const { start, end } = range;
+      res.writeHead(206, {
+        ...baseHeaders,
+        'Content-Length': end - start + 1,
+        'Content-Range': `bytes ${start}-${end}/${size}`,
+      });
+
+      const stream = createReadStream(path, { start, end });
+      stream.on('error', () => res.destroy());
+      stream.pipe(res);
+      return;
+    }
+
+    res.writeHead(200, { ...baseHeaders, 'Content-Length': size });
 
     const stream = createReadStream(path);
     stream.on('error', () => res.destroy());

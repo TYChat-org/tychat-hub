@@ -196,3 +196,96 @@ test('未知路径返回 404', async () => {
     await svc.stop();
   }
 });
+
+// ---------------------------------------------------------------------------
+// 断点续传（Range）
+// ---------------------------------------------------------------------------
+
+test('无 Range 时返回 200 并声明支持范围请求', async () => {
+  const { store, svc, port } = await startService();
+  try {
+    const token = svc.issueToken(store.findOrCreateUserByName('u', null).user.id);
+    const up = await upload(port, token, 'a.bin', Buffer.from('0123456789'));
+    const { id } = await up.json();
+
+    const res = await fetch(url(port, `/api/files/${id}`), {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('accept-ranges'), 'bytes');
+    assert.equal(await res.text(), '0123456789');
+  } finally {
+    await svc.stop();
+  }
+});
+
+test('从中间续传返回 206 与剩余内容', async () => {
+  const { store, svc, port } = await startService();
+  try {
+    const token = svc.issueToken(store.findOrCreateUserByName('u', null).user.id);
+    const up = await upload(port, token, 'a.bin', Buffer.from('0123456789'));
+    const { id } = await up.json();
+
+    const res = await fetch(url(port, `/api/files/${id}`), {
+      headers: { Authorization: `Bearer ${token}`, Range: 'bytes=4-' },
+    });
+    assert.equal(res.status, 206);
+    assert.equal(res.headers.get('content-range'), 'bytes 4-9/10');
+    assert.equal(res.headers.get('content-length'), '6');
+    assert.equal(await res.text(), '456789');
+  } finally {
+    await svc.stop();
+  }
+});
+
+test('指定区间返回 206 且长度正确', async () => {
+  const { store, svc, port } = await startService();
+  try {
+    const token = svc.issueToken(store.findOrCreateUserByName('u', null).user.id);
+    const up = await upload(port, token, 'a.bin', Buffer.from('0123456789'));
+    const { id } = await up.json();
+
+    const res = await fetch(url(port, `/api/files/${id}`), {
+      headers: { Authorization: `Bearer ${token}`, Range: 'bytes=2-5' },
+    });
+    assert.equal(res.status, 206);
+    assert.equal(res.headers.get('content-range'), 'bytes 2-5/10');
+    assert.equal(await res.text(), '2345');
+  } finally {
+    await svc.stop();
+  }
+});
+
+test('起点越界返回 416 并告知真实大小', async () => {
+  const { store, svc, port } = await startService();
+  try {
+    const token = svc.issueToken(store.findOrCreateUserByName('u', null).user.id);
+    const up = await upload(port, token, 'a.bin', Buffer.from('0123456789'));
+    const { id } = await up.json();
+
+    const res = await fetch(url(port, `/api/files/${id}`), {
+      headers: { Authorization: `Bearer ${token}`, Range: 'bytes=999-' },
+    });
+    assert.equal(res.status, 416);
+    assert.equal(res.headers.get('content-range'), 'bytes */10');
+  } finally {
+    await svc.stop();
+  }
+});
+
+test('多段 Range 按不支持处理，回退整文件', async () => {
+  const { store, svc, port } = await startService();
+  try {
+    const token = svc.issueToken(store.findOrCreateUserByName('u', null).user.id);
+    const up = await upload(port, token, 'a.bin', Buffer.from('0123456789'));
+    const { id } = await up.json();
+
+    const res = await fetch(url(port, `/api/files/${id}`), {
+      headers: { Authorization: `Bearer ${token}`, Range: 'bytes=0-1,4-5' },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), '0123456789');
+  } finally {
+    await svc.stop();
+  }
+});
