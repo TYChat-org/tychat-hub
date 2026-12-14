@@ -37,6 +37,7 @@ import {
   validateEnvelope,
 } from './proto.js';
 import { Store, DEFAULT_CHANNEL } from './store.js';
+import { startAdminConsole } from './admin.js';
 
 const STATE = Object.freeze({
   NEW: 'NEW',
@@ -73,6 +74,8 @@ export class Hub {
   #fileService = null;
   #sweeper = null;
   #log;
+  /** 启动时间戳，用于统计运行时长 */
+  #startedAt = 0;
 
   /** @type {Set<Client>} */
   #clients = new Set();
@@ -149,6 +152,133 @@ export class Hub {
   }
 
   // =========================================================================
+  // 管理接口（供控制台命令 / 运维脚本调用）
+  // =========================================================================
+
+  /** 更换邀请码：只影响新连接，已登录的不受影响 */
+  setInvite(code) {
+    const v = String(code ?? '').trim();
+    if (!v) throw new Error('邀请码不能为空');
+    this.#invite = v.toUpperCase();
+    this.#log.info(`[hub] 邀请码已更新为 ${this.#invite}`);
+    return this.#invite;
+  }
+
+  /** 当前在线用户（按登录顺序） */
+  onlineUsers() {
+    const out = [];
+    for (const c of this.#clients) {
+      if (c.state !== STATE.AUTHED || c.closed) continue;
+      out.push({
+        id: c.userId,
+        name: c.name,
+        channels: [...c.channels],
+        connectedAt: c.connectedAt,
+      });
+    }
+    return out;
+  }
+
+  /** 按用户 id / 昵称（支持前缀）查找在线连接 */
+  findClients(key) {
+    const k = String(key ?? '').trim().toLowerCase();
+    if (!k) return [];
+    const out = [];
+    for (const c of this.#clients) {
+      if (c.state !== STATE.AUTHED || c.closed) continue;
+      const id = String(c.userId ?? '').toLowerCase();
+      const name = String(c.name ?? '').toLowerCase();
+      if (id === k || name === k || id.startsWith(k) || name.startsWith(k)) out.push(c);
+    }
+    return out;
+  }
+
+  /**
+   * 踢下线。
+   * @returns {string[]} 被踢用户的昵称
+   */
+  kick(key) {
+    const list = this.findClients(key);
+    const names = [];
+    for (const c of list) {
+      names.push(c.name);
+      this.#log.warn(`[hub] 管理命令断开 ${c.name} (${c.userId})`);
+      this.#fail(c, ERR.UNAUTHORIZED, '被管理员断开');
+    }
+    return names;
+  }
+
+  /**
+   * 以系统身份往频道发一条消息。
+   * @returns {{id:string, seq:number}|null} 频道不存在时返回 null
+   */
+  systemMessage(channel, text) {
+    const ch = String(channel || DEFAULT_CHANNEL);
+    if (!this.#store.getChannel(ch)) return null;
+
+    const id = uuidv7();
+    const ts = Date.now();
+    const body = { kind: 'text', text: String(text) };
+    const { seq } = this.#store.appendMessage({
+      id,
+      channel: ch,
+      sender: 'system',
+      ts,
+      kind: 'text',
+      body,
+    });
+
+    const env = makeEnvelope({
+      id,
+      type: MSG.CHAT_RECV,
+      seq,
+      from: 'system',
+      to: ch,
+      body,
+    });
+    this.#deliverToChannel(ch, env);
+    return { id, seq };
+  }
+
+  /** 频道概览：id、成员数、最新 seq（控制台 channels 命令用） */
+  listChannelSummary() {
+    return this.#store.listChannels().map((c) => ({
+      id: c.id,
+      name: c.name ?? c.id,
+      members: this.#store.listMembers(c.id).length,
+      lastSeq: this.#store.lastMessage(c.id)?.seq ?? 0,
+    }));
+  }
+
+  /** 生成一个随机邀请码并立即生效 */
+  generateInvite() {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let s = '';
+    for (let i = 0; i < 6; i++) s += alphabet[Math.floor(Math.random() * alphabet.length)];
+    return this.setInvite(s);
+  }
+
+  /** 运行统计 */
+  stats() {
+    const users = this.#store.listUsers();
+    const channels = this.#store.listChannels();
+    return {
+      serverId: this.#serverId,
+      serverName: this.#serverName,
+      uptimeMs: this.#startedAt ? Date.now() - this.#startedAt : 0,
+      clients: this.#clients.size,
+      online: this.onlineCount,
+      users: users.length,
+      channels: channels.length,
+      maxSeq: this.#store.maxSeq(),
+      invite: this.#invite,
+      port: this.#port,
+      filePort: this.filePort,
+      db: this.#store.path ?? '(unknown)',
+    };
+  }
+
+  // =========================================================================
   // 生命周期
   // =========================================================================
 
@@ -174,6 +304,7 @@ export class Hub {
     });
 
     this.#port = /** @type {import('node:net').AddressInfo} */ (this.#server.address()).port;
+    this.#startedAt = Date.now();
 
     const sweepMs = Math.max(100, Math.min(Math.floor(this.#deadTimeoutMs / 3), 5000));
     this.#sweeper = setInterval(() => this.#sweep(), sweepMs);
@@ -812,7 +943,7 @@ async function main() {
     console.log('            请让对方在登录面板手动填写上面的 IP 与端口。');
     console.log('');
   }
-  console.log('  按 Ctrl+C 停止');
+  console.log('  输入 help 查看管理命令，Ctrl+C 停止');
   console.log('');
 
   let closing = false;
@@ -828,6 +959,9 @@ async function main() {
   };
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+  // 交互式控制台：status / online / kick / msg / stop 等
+  startAdminConsole(hub, { onStop: () => shutdown('stop') });
 }
 
 const isCli = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
