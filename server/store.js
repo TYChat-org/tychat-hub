@@ -8,6 +8,8 @@
  *  - node:sqlite 返回的行是 null-prototype 对象，统一转成普通对象再对外暴露
  */
 
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { MSG, SYNC_BATCH_LIMIT, SYNC_BATCH_MAX } from './constants.js';
@@ -86,6 +88,19 @@ export class Store {
    * @param {string} path 数据库文件路径；`:memory:` 表示内存库
    */
   constructor(path = ':memory:') {
+    // SQLite 不会自动创建父目录，目录缺失时会报
+    // "unable to open database file"（errcode 14），这里先补上。
+    if (path !== ':memory:') {
+      const dir = dirname(path);
+      if (dir && dir !== '.' && dir !== path) {
+        try {
+          mkdirSync(dir, { recursive: true });
+        } catch (err) {
+          throw new Error(`无法创建数据库目录 ${dir}：${err.message}`);
+        }
+      }
+    }
+
     this.#db = new DatabaseSync(path);
     this.#db.exec('PRAGMA journal_mode = WAL');
     this.#db.exec('PRAGMA busy_timeout = 5000');
