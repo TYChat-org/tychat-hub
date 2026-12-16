@@ -3,7 +3,7 @@
  * @see docs/server-plugin-kernel.md
  */
 
-export { ServerKernel, PLUGIN_DIR_NAME } from './kernel.js';
+export { ServerKernel, PLUGIN_DIR_NAME, PermissionError } from './kernel.js';
 export {
   SERVER_API_VERSION,
   MAX_MANIFEST_BYTES,

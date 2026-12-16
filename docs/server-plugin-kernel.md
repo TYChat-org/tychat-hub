@@ -319,7 +319,7 @@ host.capabilities()         // 当前已注册能力
 |---|---|---|
 | **S0** ✅ | 清单解析 + 扫描 + 校验 + 拒绝记录（不加载） | 空目录/坏 JSON/缺字段/路径穿越 全部拒绝且不影响 Hub。**已完成 2026-12-16**：`server/kernel/{manifest,kernel,index}.js`，`kernel.test.js` 16 项 |
 | **S1** ✅ | 进程内加载器：`activate`/`deactivate`、超时、状态机、错误隔离、日志 | 一个抛异常的插件不影响其它插件；Hub 不崩。**已完成 2026-12-16**：`activate/deactivate/activateAll/stopAll` + 最小 host + 状态事件，`kernel-lifecycle.test.js` 11 项 |
-| **S2** | HostApi 核心：`log`、`send`/`sendTo`、受限 `store` 查询、`config` | 插件能发系统消息、读频道列表 |
+| **S2** ✅ | HostApi 核心：`log`、`send`、受限 `store` 查询、`config` + 权限强制 | 插件能发系统消息、读频道列表。**已完成 2026-12-16**：`host.info/send/store.*/config.get|set`；缺权限抛 `PermissionError`（`code=PERMISSION_DENIED`）；`kernel-host-api.test.js` 10 项。**`sendTo` 未做**——Hub 尚无公开的定向发送接口，留待 S3 |
 | **S3** | EventBus + 管道（inbound/outbound，预算、drop/replace） | 一个"!ping → pong"服务端机器人插件跑通 |
 | **S4** | 能力注册表 + 权限审计 + 清单哈希信任 + 依赖检查 | 未授权调用被打日志；清单变更要求重新确认 |
 | **S5** | 把 `files.js` 迁成 `files` 插件；`auth.ok` 字段保持兼容 | 断点续传、token 撤销、多客户端并发仍通过现有测试 |

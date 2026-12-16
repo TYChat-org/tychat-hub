@@ -12,13 +12,31 @@
  */
 
 import { EventEmitter } from 'node:events';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { parseManifestFile } from './manifest.js';
 
 export const PLUGIN_DIR_NAME = 'ServerExPlugin';
+
+/**
+ * HostApi 越权错误。
+ * v1 的权限强制只覆盖 HostApi 调用——插件直接 require('node:fs') 无法阻止。
+ */
+export class PermissionError extends Error {
+  /**
+   * @param {string} permission 需要但未声明的权限
+   * @param {string} action 被调用 HostApi 方法名
+   */
+  constructor(permission, action) {
+    super(`权限不足：${action} 需要 ${permission}`);
+    this.name = 'PermissionError';
+    this.code = 'PERMISSION_DENIED';
+    this.permission = permission;
+    this.action = action;
+  }
+}
 
 /** deactivate 的默认超时（毫秒） */
 export const DEACTIVATE_TIMEOUT_MS = 3000;
@@ -73,17 +91,25 @@ export class ServerKernel extends EventEmitter {
   #pluginDir;
   /** @type {{debug:Function, info:Function, warn:Function, error:Function}} */
   #logger;
+  /** @type {any} Hub 实例（可选；S2 起用于 host.send / host.info） */
+  #hub;
+  /** @type {any} Store 实例（可选；用于 host.store 受限查询） */
+  #store;
 
   /**
-   * @param {{hubDir: string, logger?: object}} options hubDir = Hub 安装目录（其下是 ServerExPlugin/）
+   * @param {{hubDir: string, hub?: object, store?: object, logger?: object}} options
+   *   hubDir = Hub 安装目录（其下是 ServerExPlugin/）
+   *   hub / store = Hub 实例与存储实例；不传时 host.info / host.send / host.store 降级为不可用
    */
-  constructor({ hubDir, logger = console } = {}) {
+  constructor({ hubDir, hub = null, store = null, logger = console } = {}) {
     super();
     if (!hubDir || typeof hubDir !== 'string') {
       throw new Error('ServerKernel 需要 hubDir');
     }
     this.#pluginDir = join(hubDir, PLUGIN_DIR_NAME);
     this.#logger = logger || silentLogger;
+    this.#hub = hub;
+    this.#store = store;
   }
 
   /** ServerExPlugin 目录的绝对路径 */
@@ -309,7 +335,8 @@ export class ServerKernel extends EventEmitter {
   }
 
   /**
-   * S1 的最小 host：只有身份与日志。S2 会补齐 send/store/事件/管道。
+   * S2 的 host：身份、日志、info、send（系统消息）、受限 store 查询、config。
+   * 事件与管道在 S3 接入。
    * @param {{manifest: object}} entry
    */
   #createHost(entry) {
@@ -320,15 +347,127 @@ export class ServerKernel extends EventEmitter {
       fn.call(this.#logger, `${prefix} ${msg}`);
     };
 
+    const hub = this.#hub;
+    const store = this.#store;
+    const haystack = entry.manifest.permissions;
+
+    /** 权限强制：v1 只在 HostApi 调用处强制，不阻止直接 require 原生模块 */
+    const requirePerm = (permission, action) => {
+      if (haystack.includes(permission)) return;
+      this.#logger.warn(`[xprs] ${prefix} 越权尝试：${action} 需要 ${permission}`);
+      throw new PermissionError(permission, action);
+    };
+
+    const requireStore = (action) => {
+      if (store) return store;
+      throw new Error(`${action} 不可用：内核未接入 Store`);
+    };
+
     return {
       plugin: { id, name, version },
+
       log: {
         debug: (m) => log('debug', m),
         info: (m) => log('info', m),
         warn: (m) => log('warn', m),
         error: (m) => log('error', m),
       },
-      info: () => ({ serverId: null, port: 0, name: '', onlineCount: 0 }),
+
+      /** Hub 的公开信息（不涉及权限） */
+      info: () => ({
+        serverId: hub?.serverId ?? null,
+        port: hub?.port ?? 0,
+        name: hub?.serverName ?? '',
+        onlineCount: hub?.onlineCount ?? 0,
+      }),
+
+      /**
+       * 以系统身份往频道发一条消息。需要 `chat.send` 权限。
+       * @returns {{id:string, seq:number}}
+       */
+      send: (channelId, text) => {
+        requirePerm('chat.send', 'host.send');
+        if (!hub) throw new Error('host.send 不可用：内核未接入 Hub');
+        const res = hub.systemMessage(channelId, text);
+        if (!res) throw new Error(`频道不存在：${channelId}`);
+        return res;
+      },
+
+      /**
+       * 受限 Store 访问：只暴露语义化查询，**不暴露 DatabaseSync**。
+       * 需要 `storage.read` 权限。
+       */
+      store: {
+        getChannel: (channelId) => {
+          requirePerm('storage.read', 'host.store.getChannel');
+          return requireStore('host.store.getChannel').getChannel(channelId);
+        },
+        getUser: (userId) => {
+          requirePerm('storage.read', 'host.store.getUser');
+          return requireStore('host.store.getUser').getUser(userId);
+        },
+        listChannels: () => {
+          requirePerm('storage.read', 'host.store.listChannels');
+          return requireStore('host.store.listChannels').listChannels();
+        },
+        listMembers: (channelId) => {
+          requirePerm('storage.read', 'host.store.listMembers');
+          return requireStore('host.store.listMembers').listMembers(channelId);
+        },
+        listMemberDetails: (channelId) => {
+          requirePerm('storage.read', 'host.store.listMemberDetails');
+          return requireStore('host.store.listMemberDetails').listMemberDetails(channelId);
+        },
+        listUserChannels: (userId) => {
+          requirePerm('storage.read', 'host.store.listUserChannels');
+          return requireStore('host.store.listUserChannels').listUserChannels(userId);
+        },
+        getFile: (fileId) => {
+          requirePerm('storage.read', 'host.store.getFile');
+          return requireStore('host.store.getFile').getFile(fileId);
+        },
+      },
+
+      /**
+       * 插件私有配置（持久化在 ServerExPlugin/.config/<id>.json）。
+       * 读需要 config.read，写需要 config.write。
+       */
+      config: {
+        get: (key) => {
+          requirePerm('config.read', 'host.config.get');
+          const cfg = this.#loadConfig(id);
+          return Object.prototype.hasOwnProperty.call(cfg, key) ? cfg[key] : undefined;
+        },
+        set: (key, value) => {
+          requirePerm('config.write', 'host.config.set');
+          const cfg = this.#loadConfig(id);
+          cfg[key] = value;
+          this.#saveConfig(id, cfg);
+        },
+      },
     };
+  }
+
+  // -------------------------------------------------------------------------
+  // 插件私有配置
+  // -------------------------------------------------------------------------
+
+  #configFile(id) {
+    return join(this.#pluginDir, '.config', `${id}.json`);
+  }
+
+  #loadConfig(id) {
+    try {
+      const raw = readFileSync(this.#configFile(id), 'utf8');
+      const obj = JSON.parse(raw);
+      return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+    } catch {
+      return {};
+    }
+  }
+
+  #saveConfig(id, obj) {
+    mkdirSync(join(this.#pluginDir, '.config'), { recursive: true });
+    writeFileSync(this.#configFile(id), JSON.stringify(obj, null, 2));
   }
 }
