@@ -49,7 +49,7 @@ test('host.info() 反映 Hub 的公开信息', async () => {
   `);
 
   const { store, hub } = makeHub();
-  const kernel = new ServerKernel({ hubDir, hub, store, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, hub, store, logger: silent });
   await kernel.scan();
   assert.equal(await kernel.activate('info'), true);
 
@@ -72,7 +72,7 @@ test('host.send() 以系统身份发消息（需要 chat.send）', async () => {
   `);
 
   const { store, hub } = makeHub();
-  const kernel = new ServerKernel({ hubDir, hub, store, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, hub, store, logger: silent });
   await kernel.scan();
   assert.equal(await kernel.activate('sender'), true);
 
@@ -101,7 +101,7 @@ test('未声明 chat.send 时 host.send 抛 PERMISSION_DENIED', async () => {
   `);
 
   const { store, hub } = makeHub();
-  const kernel = new ServerKernel({ hubDir, hub, store, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, hub, store, logger: silent });
   await kernel.scan();
   await kernel.activate('denied');
 
@@ -125,7 +125,7 @@ test('host.store 只读查询需要 storage.read，缺权限时拒绝', async ()
   `);
 
   const { store, hub } = makeHub();
-  const kernel = new ServerKernel({ hubDir, hub, store, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, hub, store, logger: silent });
   await kernel.scan();
   await kernel.activate('denied-store');
 
@@ -145,7 +145,7 @@ test('声明 storage.read 后可读取频道与成员', async () => {
   `);
 
   const { store, hub } = makeHub();
-  const kernel = new ServerKernel({ hubDir, hub, store, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, hub, store, logger: silent });
   await kernel.scan();
   await kernel.activate('reader');
 
@@ -168,7 +168,7 @@ test('config.get/set 读写并持久化到磁盘', async () => {
     }
   `);
 
-  const kernel = new ServerKernel({ hubDir, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: silent });
   await kernel.scan();
   await kernel.activate('cfg');
   assert.equal(globalThis.__xprsCfg, 'hello');
@@ -181,7 +181,7 @@ test('config.get/set 读写并持久化到磁盘', async () => {
   }, `
     export function activate() {}
   `);
-  const kernel2 = new ServerKernel({ hubDir, logger: silent });
+  const kernel2 = new ServerKernel({ trustPolicy: 'off', hubDir, logger: silent });
   await kernel2.scan();
   await kernel2.activate('cfg2');
 
@@ -205,7 +205,7 @@ test('未声明 config.write 时 config.set 抛 PERMISSION_DENIED', async () => 
     }
   `);
 
-  const kernel = new ServerKernel({ hubDir, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: silent });
   await kernel.scan();
   await kernel.activate('cfgdenied');
 
@@ -230,7 +230,7 @@ test('host.log 写入注入的 logger 且带插件前缀', async () => {
     }
   `);
 
-  const kernel = new ServerKernel({ hubDir, logger });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger });
   await kernel.scan();
   await kernel.activate('loggerdemo');
 
@@ -251,7 +251,7 @@ test('未接入 Store 时 host.store 给出明确错误', async () => {
     }
   `);
 
-  const kernel = new ServerKernel({ hubDir, logger: silent }); // 不传 hub/store
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: silent }); // 不传 hub/store
   await kernel.scan();
   await kernel.activate('nostore');
 
@@ -271,7 +271,7 @@ test('主内核的 permissions 声明为空时 host.send 会抛错且 activate �
   `);
 
   const { store, hub } = makeHub();
-  const kernel = new ServerKernel({ hubDir, hub, store, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, hub, store, logger: silent });
   await kernel.scan();
   assert.equal(await kernel.activate('selfcatch'), true);
 

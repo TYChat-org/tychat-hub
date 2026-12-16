@@ -238,7 +238,7 @@ test('host.on 未在 subscriptions 声明的主题抛错', async () => {
   `,
   );
 
-  const kernel = new ServerKernel({ hubDir, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: silent });
   await kernel.scan();
   await kernel.activate('undeclared');
 
@@ -270,7 +270,7 @@ test('host.onPipeline 未在 contributes.pipelines 声明的阶段抛错', async
   `,
   );
 
-  const kernel = new ServerKernel({ hubDir, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: silent });
   await kernel.scan();
   await kernel.activate('nopipe');
 
@@ -301,7 +301,7 @@ test('deactivate 会撤销事件订阅与管道', async () => {
   `,
   );
 
-  const kernel = new ServerKernel({ hubDir, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: silent });
   await kernel.scan();
   await kernel.activate('revoke');
 

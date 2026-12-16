@@ -36,7 +36,7 @@ async function setup(manifest, code) {
 
   const store = new Store(':memory:');
   const hub = new Hub({ store, invite: INVITE, port: 0, logger: silent });
-  const kernel = new ServerKernel({ hubDir, hub, store, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, hub, store, logger: silent });
   hub.setKernel(kernel);
 
   await kernel.scan();

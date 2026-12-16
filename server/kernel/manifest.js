@@ -5,6 +5,7 @@
  * 校验失败的插件只进入拒绝列表，不影响其它插件与 Hub。
  */
 
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 
@@ -123,6 +124,19 @@ export function validateManifest(raw, pluginDir) {
     }
   }
 
+  const requiresPlugins = [];
+  if (raw.requires?.plugins !== undefined) {
+    if (!Array.isArray(raw.requires.plugins)) {
+      errors.push('requires.plugins 必须是数组');
+    } else {
+      for (const p of raw.requires.plugins) {
+        if (typeof p === 'string' && p.length > 0 && !requiresPlugins.includes(p)) {
+          requiresPlugins.push(p);
+        }
+      }
+    }
+  }
+
   // ---- permissions（未知权限只警告）----
   const permissions = [];
   if (raw.permissions !== undefined) {
@@ -204,7 +218,7 @@ export function validateManifest(raw, pluginDir) {
     description: typeof raw.description === 'string' ? raw.description : '',
     author: typeof raw.author === 'string' ? raw.author : '',
     runtime,
-    requires: { serverApi: serverApi ?? SERVER_API_VERSION },
+    requires: { serverApi: serverApi ?? SERVER_API_VERSION, plugins: requiresPlugins },
     permissions,
     subscriptions,
     contributes: { capabilities, pipelines },
@@ -246,9 +260,11 @@ export function parseManifestFile(pluginDir) {
     };
   }
 
+  let buffer;
   let raw;
   try {
-    raw = JSON.parse(readFileSync(path, 'utf8'));
+    buffer = readFileSync(path);
+    raw = JSON.parse(buffer.toString('utf8'));
   } catch (err) {
     return {
       valid: false,
@@ -258,5 +274,10 @@ export function parseManifestFile(pluginDir) {
     };
   }
 
-  return validateManifest(raw, pluginDir);
+  const result = validateManifest(raw, pluginDir);
+  if (result.manifest) {
+    // 清单指纹：信任记录与「清单是否变化」都基于它
+    result.manifest.hash = createHash('sha256').update(buffer).digest('hex');
+  }
+  return result;
 }

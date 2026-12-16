@@ -57,7 +57,7 @@ test('ESM 插件：activate(host) 被调用并进入 Active', async () => {
     `,
   });
 
-  const kernel = new ServerKernel({ hubDir, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: silent });
   await kernel.scan();
   assert.equal(kernel.stateOf('demo'), 'Validated');
 
@@ -85,7 +85,7 @@ test('CJS 插件（.cjs）同样可以激活', async () => {
     `,
   });
 
-  const kernel = new ServerKernel({ hubDir, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: silent });
   await kernel.scan();
   assert.equal(await kernel.activate('cjs'), true);
   assert.equal(kernel.stateOf('cjs'), 'Active');
@@ -107,7 +107,7 @@ test('activate 抛错只影响自己，不影响其它插件', async () => {
     `,
   });
 
-  const kernel = new ServerKernel({ hubDir, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: silent });
   await kernel.scan();
 
   const results = await kernel.activateAll();
@@ -136,7 +136,7 @@ test('activate 超时 → Failed，原因写死超时', async () => {
     },
   );
 
-  const kernel = new ServerKernel({ hubDir, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: silent });
   await kernel.scan();
 
   const started = Date.now();
@@ -154,7 +154,7 @@ test('模块未导出 activate 被标记为 Failed', async () => {
     'main.mjs': `export const something = 1;`,
   });
 
-  const kernel = new ServerKernel({ hubDir, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: silent });
   await kernel.scan();
 
   assert.equal(await kernel.activate('noact'), false);
@@ -171,7 +171,7 @@ test('deactivate() 被调用，状态进入 Stopped', async () => {
     `,
   });
 
-  const kernel = new ServerKernel({ hubDir, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: silent });
   await kernel.scan();
   await kernel.activate('life');
 
@@ -192,7 +192,7 @@ test('deactivate 抛错也会被强制标记为 Stopped', async () => {
     `,
   });
 
-  const kernel = new ServerKernel({ hubDir, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: silent });
   await kernel.scan();
   await kernel.activate('badstop');
 
@@ -206,7 +206,7 @@ test('状态事件按生命周期顺序发出', async () => {
     'main.mjs': `export function activate() {}`,
   });
 
-  const kernel = new ServerKernel({ hubDir, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: silent });
   await kernel.scan();
 
   const seen = [];
@@ -226,7 +226,7 @@ test('状态事件按生命周期顺序发出', async () => {
 
 test('激活未知插件返回 false 且不抛错', async () => {
   const hubDir = makeHubDir();
-  const kernel = new ServerKernel({ hubDir, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: silent });
 
   assert.equal(await kernel.activate('nope'), false);
 });
@@ -239,7 +239,7 @@ test('重复激活幂等且不会二次调用 activate', async () => {
     `,
   });
 
-  const kernel = new ServerKernel({ hubDir, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: silent });
   await kernel.scan();
   await kernel.activate('once');
   await kernel.activate('once');
@@ -257,7 +257,7 @@ test('scan 会先停用已激活插件再重新扫描', async () => {
     `,
   });
 
-  const kernel = new ServerKernel({ hubDir, logger: silent });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: silent });
   await kernel.scan();
   await kernel.activate('rescan');
   assert.equal(kernel.stateOf('rescan'), 'Active');

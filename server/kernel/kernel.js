@@ -18,6 +18,8 @@ import { pathToFileURL } from 'node:url';
 
 import { ServerEventBus } from './event-bus.js';
 import { ServerPipeline } from './pipeline.js';
+import { CapabilityRegistry } from './registry.js';
+import { TrustStore } from './trust.js';
 import { parseManifestFile } from './manifest.js';
 
 export const PLUGIN_DIR_NAME = 'ServerExPlugin';
@@ -101,13 +103,23 @@ export class ServerKernel extends EventEmitter {
   #bus;
   /** @type {ServerPipeline} */
   #pipeline;
+  /** @type {CapabilityRegistry} */
+  #registry;
+  /** @type {TrustStore} */
+  #trust;
+  /** @type {'enforce'|'warn'|'off'} */
+  #trustPolicy;
+  /** 越权审计（环形，最多 AUDIT_MAX 条） @type {{ts:number, pluginId:string, action:string, permission:string}[]} */
+  #audit = [];
+
+  static AUDIT_MAX = 200;
 
   /**
    * @param {{hubDir: string, hub?: object, store?: object, logger?: object}} options
    *   hubDir = Hub 安装目录（其下是 ServerExPlugin/）
    *   hub / store = Hub 实例与存储实例；不传时 host.info / host.send / host.store 降级为不可用
    */
-  constructor({ hubDir, hub = null, store = null, logger = console } = {}) {
+  constructor({ hubDir, hub = null, store = null, logger = console, trustPolicy = 'enforce' } = {}) {
     super();
     if (!hubDir || typeof hubDir !== 'string') {
       throw new Error('ServerKernel 需要 hubDir');
@@ -118,6 +130,59 @@ export class ServerKernel extends EventEmitter {
     this.#store = store;
     this.#bus = new ServerEventBus({ logger: this.#logger });
     this.#pipeline = new ServerPipeline({ logger: this.#logger });
+    this.#registry = new CapabilityRegistry();
+    this.#trust = new TrustStore(this.#pluginDir);
+    this.#trustPolicy = ['enforce', 'warn', 'off'].includes(trustPolicy)
+      ? trustPolicy
+      : 'enforce';
+  }
+
+  /** 能力注册表 */
+  get registry() {
+    return this.#registry;
+  }
+
+  /** 越权审计记录（副本） */
+  auditLog() {
+    return [...this.#audit];
+  }
+
+  /** 当前信任策略 */
+  get trustPolicy() {
+    return this.#trustPolicy;
+  }
+
+  /**
+   * 插件信任状态：当前清单哈希 vs 管理员上次确认的哈希。
+   * @returns {{storedHash:string|null, currentHash:string|null, trusted:boolean, changed:boolean}|null}
+   */
+  trustInfo(id) {
+    const entry = this.#plugins.get(id);
+    if (!entry) return null;
+
+    const rec = this.#trust.record(id);
+    const storedHash = rec?.hash ?? null;
+    const currentHash = entry.manifest.hash ?? null;
+    return {
+      storedHash,
+      currentHash,
+      trusted: Boolean(storedHash) && storedHash === currentHash,
+      changed: Boolean(storedHash) && storedHash !== currentHash,
+    };
+  }
+
+  /** 管理员确认：记下当前清单哈希 */
+  trust(id) {
+    const entry = this.#plugins.get(id);
+    if (!entry || !entry.manifest.hash) return false;
+    this.#trust.confirm(id, entry.manifest.hash);
+    this.#logger.info(`[xprs] 已信任插件 ${id}（${entry.manifest.hash.slice(0, 12)}）`);
+    return true;
+  }
+
+  /** 撤销信任 */
+  revokeTrust(id) {
+    this.#trust.revoke(id);
   }
 
   /** 事件总线（供 Hub 发布事件 / 诊断） */
@@ -269,6 +334,36 @@ export class ServerKernel extends EventEmitter {
     }
     if (entry.state === 'Active') return true;
 
+    // ---- 信任检查（S4）----
+    if (this.#trustPolicy !== 'off') {
+      const ti = this.trustInfo(id);
+      if (!ti.trusted) {
+        const msg = ti.changed
+          ? `插件清单已变化，需管理员重新确认信任：${id}`
+          : `插件未被信任（首次启用需管理员确认）：${id}`;
+        if (this.#trustPolicy === 'enforce') {
+          entry.state = 'Armed';
+          entry.error = msg;
+          this.#logger.warn(`[xprs] ${msg}`);
+          this.#emitState(entry, msg);
+          return false;
+        }
+        this.#logger.warn(`[xprs] ${msg}（trustPolicy=warn，继续激活）`);
+      }
+    }
+
+    // ---- 依赖检查（S4）----
+    for (const dep of entry.manifest.requires.plugins) {
+      const d = this.#plugins.get(dep);
+      if (!d || d.state !== 'Active') {
+        entry.state = 'Armed';
+        entry.error = `缺少依赖：${dep}`;
+        this.#logger.warn(`[xprs] 插件 ${id} 缺少依赖 ${dep}`);
+        this.#emitState(entry, entry.error);
+        return false;
+      }
+    }
+
     entry.state = 'Armed';
     this.#emitState(entry, null);
 
@@ -283,6 +378,9 @@ export class ServerKernel extends EventEmitter {
       entry.state = 'Starting';
       this.#emitState(entry, null);
 
+      // 先登记能力再 activate：插件在 activate 里调 host.capabilities() 要能看到自己
+      this.#registry.register(id, entry.manifest.contributes.capabilities);
+
       const host = this.#createHost(entry);
       const timeoutMs = entry.manifest.runtime.activateTimeoutMs;
       await withTimeout(
@@ -296,6 +394,7 @@ export class ServerKernel extends EventEmitter {
       this.#emitState(entry, null);
       return true;
     } catch (err) {
+      this.#registry.unregisterPlugin(id);
       entry.state = 'Failed';
       entry.error = err?.message ?? String(err);
       this.#logger.error(`[xprs] 插件 ${id} 激活失败：${entry.error}`);
@@ -334,17 +433,107 @@ export class ServerKernel extends EventEmitter {
     // 撤销该插件的全部贡献：事件订阅与管道
     this.#bus.unsubscribePlugin(id);
     this.#pipeline.unregisterPlugin(id);
+    this.#registry.unregisterPlugin(id);
     this.#emitState(entry, null);
     return true;
   }
 
-  /** 激活所有合法插件；单个失败不影响其它。@returns {Promise<{id:string, ok:boolean}[]>} */
+  /**
+   * 激活所有合法插件：按 requires.plugins 拓扑排序；缺失依赖 → Failed；循环依赖 → Failed。
+   * 单个失败不影响其它。@returns {Promise<{id:string, ok:boolean}[]>}
+   */
   async activateAll() {
     const results = [];
-    for (const [id] of this.#plugins) {
-      results.push({ id, ok: await this.activate(id) });
+
+    const cycleIds = this.#findCycles();
+    for (const id of cycleIds) {
+      const e = this.#plugins.get(id);
+      if (!e) continue;
+      e.state = 'Failed';
+      e.error = '循环依赖';
+      this.#logger.error(`[xprs] 插件 ${id} 激活失败：循环依赖`);
+      this.#emitState(e, e.error);
+      results.push({ id, ok: false });
     }
+
+    const pending = [...this.#plugins.keys()].filter(
+      (id) => !cycleIds.has(id) && this.#plugins.get(id).state !== 'Active',
+    );
+
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const id of [...pending]) {
+        const e = this.#plugins.get(id);
+        if (!e || e.state === 'Failed') {
+          pending.splice(pending.indexOf(id), 1);
+          continue;
+        }
+
+        const missing = e.manifest.requires.plugins.find((d) => !this.#plugins.has(d));
+        if (missing) {
+          e.state = 'Failed';
+          e.error = `缺少依赖：${missing}`;
+          this.#emitState(e, e.error);
+          pending.splice(pending.indexOf(id), 1);
+          results.push({ id, ok: false });
+          changed = true;
+          continue;
+        }
+
+        const ready = e.manifest.requires.plugins.every(
+          (d) => this.#plugins.get(d).state === 'Active',
+        );
+        if (!ready) continue;
+
+        const ok = await this.activate(id);
+        results.push({ id, ok });
+        pending.splice(pending.indexOf(id), 1);
+        changed = true;
+      }
+    }
+
+    for (const id of pending) {
+      const e = this.#plugins.get(id);
+      if (!e || e.state === 'Active' || e.state === 'Failed') continue;
+      e.state = 'Failed';
+      e.error = e.error || '依赖未满足';
+      this.#emitState(e, e.error);
+      results.push({ id, ok: false });
+    }
+
     return results;
+  }
+
+  /** 找出 requires.plugins 成环的插件集合 */
+  #findCycles() {
+    const ids = new Set(this.#plugins.keys());
+    const state = new Map();
+    const stack = [];
+    const cycles = new Set();
+
+    const visit = (id) => {
+      state.set(id, 1);
+      stack.push(id);
+      const e = this.#plugins.get(id);
+      for (const dep of e?.manifest.requires.plugins ?? []) {
+        if (!ids.has(dep)) continue;
+        const st = state.get(dep) ?? 0;
+        if (st === 1) {
+          const idx = stack.indexOf(dep);
+          for (let i = idx; i < stack.length; i++) cycles.add(stack[i]);
+        } else if (st === 0) {
+          visit(dep);
+        }
+      }
+      stack.pop();
+      state.set(id, 2);
+    };
+
+    for (const id of ids) {
+      if ((state.get(id) ?? 0) === 0) visit(id);
+    }
+    return cycles;
   }
 
   /** 停止所有已激活的插件（逆序）。@returns {Promise<void>} */
@@ -390,6 +579,12 @@ export class ServerKernel extends EventEmitter {
     /** 权限强制：v1 只在 HostApi 调用处强制，不阻止直接 require 原生模块 */
     const requirePerm = (permission, action) => {
       if (haystack.includes(permission)) return;
+
+      const rec = { ts: Date.now(), pluginId: id, action, permission };
+      this.#audit.push(rec);
+      if (this.#audit.length > ServerKernel.AUDIT_MAX) this.#audit.shift();
+      this.emit('audit', rec);
+
       this.#logger.warn(`[xprs] ${prefix} 越权尝试：${action} 需要 ${permission}`);
       throw new PermissionError(permission, action);
     };
@@ -416,6 +611,9 @@ export class ServerKernel extends EventEmitter {
         name: hub?.serverName ?? '',
         onlineCount: hub?.onlineCount ?? 0,
       }),
+
+      /** 当前已注册的能力及其提供者 */
+      capabilities: () => this.#registry.list(),
 
       /**
        * 订阅事件主题。必须在清单 `subscriptions` 中声明，否则抛错。

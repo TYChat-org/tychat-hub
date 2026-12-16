@@ -26,6 +26,9 @@ const HELP = `
   bans                  列出已封禁的 IP
   msg <频道> <文本>     以系统身份发一条消息（频道省略时发到 #general）
   stats                 运行统计（消息总数、用户数、频道数）
+  plugins               列出插件及其信任状态
+  trust <id>            确认信任某个插件的当前清单（重启后生效）
+  untrust <id>          撤销对某个插件的信任
   stop / quit           优雅停止服务端
 
 提示：直接按 Ctrl+C 也可以停止服务端。
@@ -50,7 +53,7 @@ function formatUptime(ms) {
  * 执行一条命令。
  * @returns {string} 要打印的文本（空字符串表示什么都不输出）
  */
-export function runAdminCommand(hub, line, { onStop } = {}) {
+export function runAdminCommand(hub, line, { onStop, kernel = null } = {}) {
   const raw = String(line ?? '').trim();
   if (!raw) return '';
 
@@ -179,6 +182,37 @@ export function runAdminCommand(hub, line, { onStop } = {}) {
       ].join('\n');
     }
 
+    case 'plugins':
+    case 'plugin': {
+      if (!kernel) return '插件内核未接入。';
+      const list = kernel.plugins;
+      if (list.length === 0) return '没有已发现的插件（ServerExPlugin 为空）。';
+      const rows = list.map((p) => {
+        const ti = kernel.trustInfo(p.manifest.id);
+        const trust = ti?.trusted
+          ? '已信任'
+          : (ti?.changed ? '待重新确认' : '未信任');
+        return `  ${p.manifest.id}  v${p.manifest.version}  ${p.state}  [${trust}]${p.error ? '  ' + p.error : ''}`;
+      });
+      return ['插件：', ...rows].join('\n');
+    }
+
+    case 'trust': {
+      if (!kernel) return '插件内核未接入。';
+      if (!rest) return '用法：trust <插件id>';
+      if (!kernel.has(rest)) return `找不到插件：${rest}`;
+      const ti = kernel.trustInfo(rest);
+      kernel.trust(rest);
+      return `已信任 ${rest}（清单 ${ti?.currentHash?.slice(0, 12) ?? '?'}）。重启服务端后生效。`;
+    }
+
+    case 'untrust': {
+      if (!kernel) return '插件内核未接入。';
+      if (!rest) return '用法：untrust <插件id>';
+      kernel.revokeTrust(rest);
+      return `已撤销对 ${rest} 的信任。`;
+    }
+
     case 'stop':
     case 'quit':
     case 'exit':
@@ -200,7 +234,7 @@ export function runAdminCommand(hub, line, { onStop } = {}) {
  * @param {{onStop?: Function, log?: Console}} [opts]
  * @returns {import('node:readline').Interface|null}
  */
-export function startAdminConsole(hub, { onStop, log = console, force = false } = {}) {
+export function startAdminConsole(hub, { onStop, log = console, force = false, kernel = null } = {}) {
   // 非交互（管道/重定向）时不接管，避免和自动化脚本抢 stdin；
   // 自动化测试可用 TYCHAT_CONSOLE=1 强制启用。
   const interactive = process.stdin.isTTY || force || process.env.TYCHAT_CONSOLE === '1';
@@ -218,7 +252,7 @@ export function startAdminConsole(hub, { onStop, log = console, force = false } 
   rl.on('line', (line) => {
     let out = '';
     try {
-      out = runAdminCommand(hub, line, { onStop });
+      out = runAdminCommand(hub, line, { onStop, kernel });
     } catch (err) {
       out = `命令执行失败：${err.message}`;
     }

@@ -50,7 +50,7 @@ function writePlugin(hubDir, folder, manifest, opts = {}) {
 
 test('目录不存在时扫描返回 0', async () => {
   const hubDir = makeHubDir();
-  const kernel = new ServerKernel({ hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
   assert.equal(await kernel.scan(), 0);
   assert.equal(kernel.count, 0);
   assert.deepEqual(kernel.rejections, []);
@@ -68,7 +68,7 @@ test('合法插件被登记为 Validated', async () => {
     },
   });
 
-  const kernel = new ServerKernel({ hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
   assert.equal(await kernel.scan(), 1);
 
   const entry = kernel.find('hello');
@@ -89,7 +89,7 @@ test('缺少 apiVersion 被拒绝', async () => {
   delete m.apiVersion;
   writePlugin(hubDir, 'a', m);
 
-  const kernel = new ServerKernel({ hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
   assert.equal(await kernel.scan(), 0);
   assert.equal(kernel.rejections.length, 1);
   assert.match(kernel.rejections[0].reason, /apiVersion/);
@@ -99,7 +99,7 @@ test('apiVersion 高于内核支持版本被拒绝', async () => {
   const hubDir = makeHubDir();
   writePlugin(hubDir, 'future', { ...tilde('future'), apiVersion: SERVER_API_VERSION + 1 });
 
-  const kernel = new ServerKernel({ hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
   assert.equal(await kernel.scan(), 0);
   assert.match(kernel.rejections[0].reason, /apiVersion/);
 });
@@ -110,7 +110,7 @@ test('entry 越出插件目录被拒绝', async () => {
   m.runtime.entry = '../outside.js';
   writePlugin(hubDir, 'evil', m, { writeEntry: false });
 
-  const kernel = new ServerKernel({ hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
   assert.equal(await kernel.scan(), 0);
   assert.match(kernel.rejections[0].reason, /entry/);
 });
@@ -119,7 +119,7 @@ test('entry 文件不存在被拒绝', async () => {
   const hubDir = makeHubDir();
   writePlugin(hubDir, 'missing', tilde('missing'), { writeEntry: false });
 
-  const kernel = new ServerKernel({ hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
   assert.equal(await kernel.scan(), 0);
   assert.match(kernel.rejections[0].reason, /entry/);
 });
@@ -130,7 +130,7 @@ test('非法 JSON 被拒绝', async () => {
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'server-plugin.json'), '{not json');
 
-  const kernel = new ServerKernel({ hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
   assert.equal(await kernel.scan(), 0);
   assert.match(kernel.rejections[0].reason, /JSON/);
 });
@@ -139,7 +139,7 @@ test('缺少 server-plugin.json 被拒绝', async () => {
   const hubDir = makeHubDir();
   writePlugin(hubDir, 'nomanifest', tilde('nomanifest'), { writeManifest: false });
 
-  const kernel = new ServerKernel({ hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
   assert.equal(await kernel.scan(), 0);
   assert.match(kernel.rejections[0].reason, /server-plugin\.json/);
 });
@@ -149,7 +149,7 @@ test('重复 id 只保留先扫描到的', async () => {
   writePlugin(hubDir, 'a', tilde('same'));
   writePlugin(hubDir, 'b', tilde('same'));
 
-  const kernel = new ServerKernel({ hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
   assert.equal(await kernel.scan(), 1);
   assert.equal(kernel.rejections.length, 1);
   assert.match(kernel.rejections[0].reason, /重复/);
@@ -161,7 +161,7 @@ test('_disabled_ 前缀与隐藏目录被跳过', async () => {
   writePlugin(hubDir, '.hidden', tilde('hidden'));
   writePlugin(hubDir, 'ok', tilde('ok'));
 
-  const kernel = new ServerKernel({ hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
   assert.equal(await kernel.scan(), 1);
   assert.ok(kernel.find('ok'));
   assert.equal(kernel.rejections.length, 0);
@@ -171,7 +171,7 @@ test('未知权限只警告不拒绝', async () => {
   const hubDir = makeHubDir();
   writePlugin(hubDir, 'warn', { ...tilde('warn'), permissions: ['chat.send', 'unknown.perm'] });
 
-  const kernel = new ServerKernel({ hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
   assert.equal(await kernel.scan(), 1);
 
   const entry = kernel.find('warn');
@@ -187,7 +187,7 @@ test('非法 pipeline stage 被拒绝', async () => {
     contributes: { pipelines: [{ stage: 'sideways', priority: 1 }] },
   });
 
-  const kernel = new ServerKernel({ hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
   assert.equal(await kernel.scan(), 0);
   assert.match(kernel.rejections[0].reason, /stage/);
 });
@@ -198,7 +198,7 @@ test('不支持的 runtime.type 被拒绝', async () => {
   m.runtime = { type: 'process', entry: 'main.js' };
   writePlugin(hubDir, 'proc', m);
 
-  const kernel = new ServerKernel({ hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
   assert.equal(await kernel.scan(), 0);
   assert.match(kernel.rejections[0].reason, /runtime\.type/);
 });
@@ -208,7 +208,7 @@ test('扫描发出 scanned 事件', async () => {
   writePlugin(hubDir, 'ok', tilde('ok'));
   writePlugin(hubDir, 'bad', { ...tilde('bad'), apiVersion: 99 });
 
-  const kernel = new ServerKernel({ hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
   /** @type {object[]} */
   const events = [];
   kernel.on('scanned', (e) => events.push(e));

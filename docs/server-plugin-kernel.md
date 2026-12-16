@@ -235,9 +235,11 @@ Discovered → Validated → Armed → Starting ──activate()──▶ Active
 | `config.read` / `config.write` | 读写 Hub 配置 |
 | `file.read` / `file.write` | 读写文件存储目录 |
 
-- 权限在清单里**声明**；内核在调用 HostApi 时**检查**并记录越权尝试。
+- 权限在清单里**声明**；内核在调用 HostApi 时**检查**并记录越权尝试（`kernel.auditLog()` + `audit` 事件）。
 - 进程内无法阻止插件直接 `require('node:fs')`——权限是**审计与事故排查**，不是安全边界。
 - 首次加载 / 清单变化：`trust.js` 记录清单哈希并要求管理员确认（S4）。
+  - `trustPolicy` 三档：`enforce`（默认，未信任拒绝激活）、`warn`（只警告）、`off`（不检查，测试用）。
+  - 管理员用控制台命令 `plugins` 查看状态、`trust <id>` 确认当前清单、`untrust <id>` 撤销。信任记录在 `ServerExPlugin/.trusted/<id>.json`。
 
 ---
 
@@ -324,7 +326,7 @@ host.capabilities()         // 当前已注册能力
 | **S1** ✅ | 进程内加载器：`activate`/`deactivate`、超时、状态机、错误隔离、日志 | 一个抛异常的插件不影响其它插件；Hub 不崩。**已完成 2026-12-16**：`activate/deactivate/activateAll/stopAll` + 最小 host + 状态事件，`kernel-lifecycle.test.js` 11 项 |
 | **S2** ✅ | HostApi 核心：`log`、`send`、受限 `store` 查询、`config` + 权限强制 | 插件能发系统消息、读频道列表。**已完成 2026-12-16**：`host.info/send/store.*/config.get|set`；缺权限抛 `PermissionError`（`code=PERMISSION_DENIED`）；`kernel-host-api.test.js` 10 项。**`sendTo` 未做**——Hub 尚无公开的定向发送接口，留待 S3 |
 | **S3** ✅ | EventBus + 管道（inbound/outbound，预算、drop/replace） | 一个"!ping → pong"服务端机器人插件跑通。**已完成 2026-12-16**：`event-bus.js` / `pipeline.js`；`host.on/off/onPipeline`（未声明即抛错）；`hub.js` 的 `#onChatSend` 接入 inbound/outbound 管道并改 async + 串行队列；已发布事件见下 |
-| **S4** | 能力注册表 + 权限审计 + 清单哈希信任 + 依赖检查 | 未授权调用被打日志；清单变更要求重新确认 |
+| **S4** ✅ | 能力注册表 + 权限审计 + 清单哈希信任 + 依赖检查 | 未授权调用被打日志；清单变更要求重新确认。**已完成 2026-12-16**：`registry.js`、`trust.js`；`trustPolicy`（`enforce` 默认 / `warn` / `off`）；`requires.plugins` 拓扑排序与环检测；审计 `auditLog()` + `audit` 事件；控制台 `plugins/trust/untrust`；`kernel-s4.test.js` 11 项 |
 | **S5** | 把 `files.js` 迁成 `files` 插件；`auth.ok` 字段保持兼容 | 断点续传、token 撤销、多客户端并发仍通过现有测试 |
 | **S6** | 进程外插件形态（stdio JSON-RPC，对齐客户端 XPR 协议） | 一个独立 node 进程插件能收发事件 |
 

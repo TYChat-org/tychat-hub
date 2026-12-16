@@ -1222,7 +1222,7 @@ async function main() {
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 
   // 交互式控制台：status / online / kick / msg / stop 等
-  startAdminConsole(hub, { onStop: () => shutdown('stop') });
+  startAdminConsole(hub, { onStop: () => shutdown('stop'), kernel });
 }
 
 const isCli = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
