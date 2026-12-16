@@ -58,6 +58,7 @@ test('host.info() 反映 Hub 的公开信息', async () => {
     port: hub.port,
     name: hub.serverName,
     onlineCount: 0,
+    dataDir: null,
   });
 
   delete globalThis.__xprsInfo;

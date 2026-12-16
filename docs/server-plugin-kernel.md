@@ -82,8 +82,12 @@ ExPlugin/hub/                       ← Hub 插件安装目录
 │       ├── pipeline.js             inbound / outbound 管道
 │       ├── registry.js             能力注册表
 │       └── trust.js                清单哈希信任（可选）
-├── ServerExPlugin/                 ← 插件目录（初始为空）
-│   └── <id>/
+├── ServerExPlugin/                 ← 插件目录（仓库根同名，打包进 hub 安装目录）
+│   ├── files/                      ← 已迁移的 files 插件（S5）
+│   │   ├── server-plugin.json
+│   │   ├── main.mjs
+│   │   └── file-service.mjs
+│   └── <id>/                       ← 其它插件
 │       ├── server-plugin.json
 │       └── main.js
 └── node/node.exe                   ← Hub 自带的 Node 运行时
@@ -313,8 +317,11 @@ host.capabilities()         // 当前已注册能力
 | 文件元数据入库 | `host.store` 文件相关方法 |
 | 断开连接时撤销 token | 订阅 `user.left` / `conn.closed` |
 
-**建议顺序**：先让 XPR-Server 的 S0–S3 跑起来，再迁 files；迁移时保持
-`auth.ok` 字段名不变（`file_port`/`file_token`/`max_file_size`），客户端零改动。
+**S5 已完成（2026-12-16）**：`server/files.js` 已移为 `ServerExPlugin/files/file-service.mjs`，
+入口 `main.mjs` 在 `activate(host)` 登记 `file.transfer` 能力实现（`provide`），Hub 在
+`hub.start()` 后调 `provider.start(httpPort, { maxSize })` 启动 HTTP；`auth.ok` 的
+`file_port`/`file_token`/`max_file_size` 字段名不变，客户端零改动。
+注意：默认 `trustPolicy = 'enforce'`，首次启动需要在控制台执行 `trust files` 才启用文件服务。
 
 ---
 
@@ -327,7 +334,7 @@ host.capabilities()         // 当前已注册能力
 | **S2** ✅ | HostApi 核心：`log`、`send`、受限 `store` 查询、`config` + 权限强制 | 插件能发系统消息、读频道列表。**已完成 2026-12-16**：`host.info/send/store.*/config.get|set`；缺权限抛 `PermissionError`（`code=PERMISSION_DENIED`）；`kernel-host-api.test.js` 10 项。**`sendTo` 未做**——Hub 尚无公开的定向发送接口，留待 S3 |
 | **S3** ✅ | EventBus + 管道（inbound/outbound，预算、drop/replace） | 一个"!ping → pong"服务端机器人插件跑通。**已完成 2026-12-16**：`event-bus.js` / `pipeline.js`；`host.on/off/onPipeline`（未声明即抛错）；`hub.js` 的 `#onChatSend` 接入 inbound/outbound 管道并改 async + 串行队列；已发布事件见下 |
 | **S4** ✅ | 能力注册表 + 权限审计 + 清单哈希信任 + 依赖检查 | 未授权调用被打日志；清单变更要求重新确认。**已完成 2026-12-16**：`registry.js`、`trust.js`；`trustPolicy`（`enforce` 默认 / `warn` / `off`）；`requires.plugins` 拓扑排序与环检测；审计 `auditLog()` + `audit` 事件；控制台 `plugins/trust/untrust`；`kernel-s4.test.js` 11 项 |
-| **S5** | 把 `files.js` 迁成 `files` 插件；`auth.ok` 字段保持兼容 | 断点续传、token 撤销、多客户端并发仍通过现有测试 |
+| **S5** ✅ | 把 `files.js` 迁成 `files` 插件；`auth.ok` 字段保持兼容 | 断点续传、token 撤销、多客户端并发仍通过现有测试。**已完成 2026-12-16**：`server/files.js` → `ServerExPlugin/files/`（清单 + `main.mjs` + `file-service.mjs`）；HostApi 增 `host.provide(name, impl)`、`host.info().dataDir`、`host.store.addFile`（`storage.write`）；Hub 改为 `kernel.capability('file.transfer')` 取提供者；`package.ps1` 补打包 `kernel/` 与 `ServerExPlugin/`；`kernel-files-plugin.test.js` 3 项 |
 | **S6** | 进程外插件形态（stdio JSON-RPC，对齐客户端 XPR 协议） | 一个独立 node 进程插件能收发事件 |
 
 ---

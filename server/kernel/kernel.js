@@ -109,6 +109,8 @@ export class ServerKernel extends EventEmitter {
   #trust;
   /** @type {'enforce'|'warn'|'off'} */
   #trustPolicy;
+  /** @type {string|null} 数据目录（插件数据根，由 main() 传入） */
+  #dataDir = null;
   /** 越权审计（环形，最多 AUDIT_MAX 条） @type {{ts:number, pluginId:string, action:string, permission:string}[]} */
   #audit = [];
 
@@ -119,7 +121,14 @@ export class ServerKernel extends EventEmitter {
    *   hubDir = Hub 安装目录（其下是 ServerExPlugin/）
    *   hub / store = Hub 实例与存储实例；不传时 host.info / host.send / host.store 降级为不可用
    */
-  constructor({ hubDir, hub = null, store = null, logger = console, trustPolicy = 'enforce' } = {}) {
+  constructor({
+    hubDir,
+    hub = null,
+    store = null,
+    dataDir = null,
+    logger = console,
+    trustPolicy = 'enforce',
+  } = {}) {
     super();
     if (!hubDir || typeof hubDir !== 'string') {
       throw new Error('ServerKernel 需要 hubDir');
@@ -128,6 +137,7 @@ export class ServerKernel extends EventEmitter {
     this.#logger = logger || silentLogger;
     this.#hub = hub;
     this.#store = store;
+    this.#dataDir = dataDir ?? null;
     this.#bus = new ServerEventBus({ logger: this.#logger });
     this.#pipeline = new ServerPipeline({ logger: this.#logger });
     this.#registry = new CapabilityRegistry();
@@ -140,6 +150,11 @@ export class ServerKernel extends EventEmitter {
   /** 能力注册表 */
   get registry() {
     return this.#registry;
+  }
+
+  /** 取某能力的实现对象（Hub 用）；没有返回 null */
+  capability(name) {
+    return this.#registry.get(name);
   }
 
   /** 越权审计记录（副本） */
@@ -610,10 +625,25 @@ export class ServerKernel extends EventEmitter {
         port: hub?.port ?? 0,
         name: hub?.serverName ?? '',
         onlineCount: hub?.onlineCount ?? 0,
+        dataDir: this.#dataDir,
       }),
 
       /** 当前已注册的能力及其提供者 */
       capabilities: () => this.#registry.list(),
+
+      /**
+       * 登记某能力的实现对象。能力名必须在清单 contributes.capabilities 中声明。
+       * Hub 通过 kernel.capability(name) 取到它。
+       */
+      provide: (name, impl) => {
+        if (!entry.manifest.contributes.capabilities.includes(name)) {
+          throw new Error(`能力未在清单 contributes.capabilities 中声明：${name}`);
+        }
+        if (!impl || (typeof impl !== 'object' && typeof impl !== 'function')) {
+          throw new TypeError('能力实现必须是对象');
+        }
+        this.#registry.provide(name, id, impl);
+      },
 
       /**
        * 订阅事件主题。必须在清单 `subscriptions` 中声明，否则抛错。
@@ -690,6 +720,10 @@ export class ServerKernel extends EventEmitter {
         getFile: (fileId) => {
           requirePerm('storage.read', 'host.store.getFile');
           return requireStore('host.store.getFile').getFile(fileId);
+        },
+        addFile: (record) => {
+          requirePerm('storage.write', 'host.store.addFile');
+          return requireStore('host.store.addFile').addFile(record);
         },
       },
 

@@ -27,7 +27,6 @@ import {
 } from './constants.js';
 import { FrameDecoder, encodeFrame, ProtocolError } from './frame.js';
 import { Discovery } from './discovery.js';
-import { FileService, DEFAULT_FILE_DIR } from './files.js';
 import { ServerKernel } from './kernel/index.js';
 import {
   dmChannelId,
@@ -137,6 +136,16 @@ export class Hub {
     this.#kernel = kernel;
   }
 
+  /**
+   * 当前生效的文件服务提供者：
+   *   1. 构造参数 fileService（测试注入的覆盖）
+   *   2. 内核能力 file.transfer（正常路径：files 插件提供）
+   */
+  #file() {
+    if (this.#fileService) return this.#fileService;
+    return this.#kernel?.capability?.('file.transfer') ?? null;
+  }
+
   get port() {
     return this.#port;
   }
@@ -160,12 +169,14 @@ export class Hub {
   /** 在线用户数（已鉴权） */
   /** 文件服务端口（未启用时为 0） */
   get filePort() {
-    return this.#fileService ? this.#fileService.port : 0;
+    const f = this.#file();
+    return f ? f.port : 0;
   }
 
   /** 单文件大小上限（字节） */
   get maxFileSize() {
-    return this.#fileService ? this.#fileService.maxSize : 0;
+    const f = this.#file();
+    return f ? f.maxSize : 0;
   }
 
   get onlineCount() {
@@ -711,8 +722,9 @@ export class Hub {
 
     // 文件服务令牌：绑定本次连接，断开即失效
     let fileToken = null;
-    if (this.#fileService) {
-      fileToken = this.#fileService.issueToken(user.id);
+    const fileProvider = this.#file();
+    if (fileProvider) {
+      fileToken = fileProvider.issueToken(user.id);
       client.fileToken = fileToken;
     }
 
@@ -1067,8 +1079,9 @@ export class Hub {
     }, 100);
     t.unref?.();
 
-    if (client.fileToken && this.#fileService) {
-      this.#fileService.revokeToken(client.fileToken);
+    const fileProvider = this.#file();
+    if (client.fileToken && fileProvider) {
+      fileProvider.revokeToken(client.fileToken);
       client.fileToken = null;
     }
 
@@ -1126,27 +1139,24 @@ async function main() {
 
   const store = new Store(dbPath);
 
-  // 文件服务：与聊天同进程，独立 HTTP 端口（默认主端口 + 1）
-  const fileDir = join(dirname(dbPath), DEFAULT_FILE_DIR);
-  const fileService = new FileService({
-    store,
-    dir: fileDir,
-    maxSize: Number(args.maxFileSize ?? 200 * 1024 * 1024),
-  });
-
   const hub = new Hub({
     store,
     invite,
     serverName: name,
     port,
     bind,
-    fileService,
     banFile: join(dirname(dbPath), 'bans.json'),
   });
 
   // XPR-Server 插件：目录在 Hub 安装目录下（server/ 的上一级 / ServerExPlugin）
   const hubDir = dirname(dirname(fileURLToPath(import.meta.url)));
-  const kernel = new ServerKernel({ hubDir, hub, store, logger: console });
+  const kernel = new ServerKernel({
+    hubDir,
+    hub,
+    store,
+    dataDir: dirname(dbPath),
+    logger: console,
+  });
   hub.setKernel(kernel);
 
   const pluginCount = await kernel.scan();
@@ -1163,8 +1173,14 @@ async function main() {
 
   await hub.start();
 
+  // 文件服务由 files 插件提供（file.transfer 能力）；未信任/未启用时跳过
   const httpPort = Number(args.httpPort ?? hub.port + 1);
-  await fileService.start(httpPort);
+  const fileProvider = kernel.capability('file.transfer');
+  if (fileProvider) {
+    await fileProvider.start(httpPort, {
+      maxSize: Number(args.maxFileSize ?? 200 * 1024 * 1024),
+    });
+  }
 
   /** @type {Discovery|null} */
   let discovery = null;
@@ -1188,7 +1204,12 @@ async function main() {
   console.log(`  TYChat Hub  ·  ${name}`);
   console.log(line);
   console.log(`  监听地址 : ${bind}:${hub.port}`);
-  console.log(`  文件服务 : HTTP ${fileService.port}（上限 ${Math.round(fileService.maxSize / 1024 / 1024)} MB）`);
+  const fp = kernel.capability('file.transfer');
+  console.log(
+    fp && fp.port > 0
+      ? `  文件服务 : HTTP ${fp.port}（上限 ${Math.round(fp.maxSize / 1024 / 1024)} MB）`
+      : '  文件服务 : 未启用（需要信任并启用 files 插件）',
+  );
   console.log(
     discovery
       ? `  发现服务 : 开启（UDP ${discovery.port}，同网段可自动搜到）`
@@ -1213,7 +1234,6 @@ async function main() {
     console.log(`\n收到 ${sig}，正在关闭 ...`);
     await kernel.stopAll();
     if (discovery) await discovery.stop();
-    await fileService.stop();
     await hub.close();
     store.close();
     process.exit(0);

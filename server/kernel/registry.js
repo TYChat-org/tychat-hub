@@ -9,6 +9,8 @@
 export class CapabilityRegistry {
   /** @type {Map<string, Set<string>>} capability → pluginIds */
   #map = new Map();
+  /** @type {Map<string, Map<string, any>>} capability → (pluginId → 实现对象) */
+  #impls = new Map();
 
   /**
    * @param {string} pluginId
@@ -22,11 +24,44 @@ export class CapabilityRegistry {
     }
   }
 
+  /**
+   * 登记某插件对某能力的实现对象（host.provide 内部调用）。
+   * @param {string} name
+   * @param {string} pluginId
+   * @param {any} impl
+   */
+  provide(name, pluginId, impl) {
+    if (typeof name !== 'string' || name.length === 0) return;
+    if (!this.#map.has(name)) this.#map.set(name, new Set());
+    this.#map.get(name).add(pluginId);
+    if (!this.#impls.has(name)) this.#impls.set(name, new Map());
+    this.#impls.get(name).set(pluginId, impl);
+  }
+
+  /** 取某能力的第一个实现对象；没有返回 null */
+  get(name) {
+    const map = this.#impls.get(name);
+    if (!map) return null;
+    const first = map.values().next();
+    return first.done ? null : first.value;
+  }
+
+  /** 某能力的全部实现 [{pluginId, impl}] */
+  implementations(name) {
+    const map = this.#impls.get(name);
+    if (!map) return [];
+    return [...map.entries()].map(([pluginId, impl]) => ({ pluginId, impl }));
+  }
+
   /** 插件停用/卸载时撤销它的全部能力 */
   unregisterPlugin(pluginId) {
     for (const [cap, set] of this.#map) {
       set.delete(pluginId);
       if (set.size === 0) this.#map.delete(cap);
+    }
+    for (const [cap, map] of this.#impls) {
+      map.delete(pluginId);
+      if (map.size === 0) this.#impls.delete(cap);
     }
   }
 
