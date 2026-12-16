@@ -4,7 +4,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { Hub } from '../hub.js';
@@ -325,7 +325,9 @@ test('ban 不存在的标识符时给出提示', async () => {
 });
 
 test('封禁列表持久化到文件', async () => {
-  const dir = mkdtempSync(join(process.cwd(), 'build', 'tmp', 'ban-'));
+  const base = join(process.cwd(), 'build', 'tmp');
+  mkdirSync(base, { recursive: true });
+  const dir = mkdtempSync(join(base, 'ban-'));
   const banFile = join(dir, 'bans.json');
   try {
     const s1 = new Store(':memory:');

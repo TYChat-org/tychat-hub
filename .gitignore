@@ -1,0 +1,24 @@
+# 构建 / 测试临时文件
+/build/
+
+# 运行时数据
+*.db
+*.db-wal
+*.db-shm
+*.log
+settings/
+ServerExPlugin/.config/
+ServerExPlugin/.trusted/
+
+# 依赖与缓存
+node_modules/
+.npm/
+.cache/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+Desktop.ini
+.DS_Store

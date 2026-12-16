@@ -1,0 +1,15 @@
+{
+  "name": "tychat-hub",
+  "version": "0.1.0",
+  "private": true,
+  "license": "GPL-3.0-or-later",
+  "description": "TYChat 内网聊天服务端（零 npm 依赖）",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node hub.js",
+    "test": "node --test --test-isolation=none \"test/*.test.js\""
+  }
+}
