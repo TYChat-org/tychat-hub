@@ -17,7 +17,7 @@ function makeDataDir() {
   return mkdtempSync(join(base, 'xprs-s5-'));
 }
 
-/** 仓库根下有 ServerExPlugin/files，正好作为 hubDir 的插件目录 */
+/** 仓库根下有 ServerExPlugin/FileTransferServerTool，正好作为 hubDir 的插件目录 */
 async function setupFilesPlugin(trustPolicy = 'off') {
   const dataDir = makeDataDir();
   const store = new Store(':memory:');
@@ -33,7 +33,7 @@ async function setupFilesPlugin(trustPolicy = 'off') {
   hub.setKernel(kernel);
 
   const count = await kernel.scan();
-  const activated = await kernel.activate('files');
+  const activated = await kernel.activate('FileTransferServerTool');
   await hub.start();
 
   const provider = kernel.capability('file.transfer');
@@ -48,13 +48,13 @@ async function teardown(ctx) {
   ctx.store.close();
 }
 
-test('files 插件经内核激活并注册 file.transfer 能力', async () => {
+test('FileTransferServerTool 经内核激活并注册 file.transfer 能力', async () => {
   const ctx = await setupFilesPlugin();
   try {
     assert.ok(ctx.count >= 1);
     assert.equal(ctx.activated, true);
-    assert.equal(ctx.kernel.stateOf('files'), 'Active');
-    assert.deepEqual(ctx.kernel.registry.providers('file.transfer'), ['files']);
+    assert.equal(ctx.kernel.stateOf('FileTransferServerTool'), 'Active');
+    assert.deepEqual(ctx.kernel.registry.providers('file.transfer'), ['FileTransferServerTool']);
     assert.ok(ctx.provider);
     assert.ok(ctx.provider.port > 0);
     assert.equal(ctx.provider.maxSize, 2 * 1024 * 1024);
@@ -63,7 +63,7 @@ test('files 插件经内核激活并注册 file.transfer 能力', async () => {
   }
 });
 
-test('经 files 插件：auth.ok 字段兼容 + 上传下载（含 Range）+ 断线撤销 token', async () => {
+test('经 FileTransferServerTool：auth.ok 字段兼容 + 上传下载（含 Range）+ 断线撤销 token', async () => {
   const ctx = await setupFilesPlugin();
   const c = new TestClient(ctx.hub.port);
   try {
@@ -122,9 +122,9 @@ test('默认 trustPolicy=enforce：未信任的 files 不激活，Hub 文件服�
   hub.setKernel(kernel);
 
   await kernel.scan();
-  assert.equal(await kernel.activate('files'), false);
-  assert.equal(kernel.stateOf('files'), 'Armed');
-  assert.match(kernel.find('files').error, /未被信任/);
+  assert.equal(await kernel.activate('FileTransferServerTool'), false);
+  assert.equal(kernel.stateOf('FileTransferServerTool'), 'Armed');
+  assert.match(kernel.find('FileTransferServerTool').error, /未被信任/);
   assert.equal(kernel.capability('file.transfer'), null);
 
   await hub.start();

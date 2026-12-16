@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 
 import { Hub } from '../hub.js';
 import { Store, DEFAULT_CHANNEL } from '../store.js';
-import { FileService } from '../../ServerExPlugin/files/file-service.mjs';
+import { FileService } from '../../ServerExPlugin/FileTransferServerTool/file-service.mjs';
 import { TestClient } from './helpers/test-client.js';
 
 const silent = { info() {}, warn() {}, error() {} };

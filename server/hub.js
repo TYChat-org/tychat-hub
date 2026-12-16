@@ -139,7 +139,7 @@ export class Hub {
   /**
    * 当前生效的文件服务提供者：
    *   1. 构造参数 fileService（测试注入的覆盖）
-   *   2. 内核能力 file.transfer（正常路径：files 插件提供）
+   *   2. 内核能力 file.transfer（正常路径：FileTransferServerTool 插件提供）
    */
   #file() {
     if (this.#fileService) return this.#fileService;
@@ -1204,7 +1204,7 @@ async function main() {
 
   await hub.start();
 
-  // 文件服务由 files 插件提供（file.transfer 能力）；未信任/未启用时跳过
+  // 文件服务由 FileTransferServerTool 插件提供（file.transfer 能力）；未信任/未启用时跳过
   const httpPort = Number(args.httpPort ?? hub.port + 1);
   const fileProvider = kernel.capability('file.transfer');
   if (fileProvider) {
@@ -1239,7 +1239,7 @@ async function main() {
   console.log(
     fp && fp.port > 0
       ? `  文件服务 : HTTP ${fp.port}（上限 ${Math.round(fp.maxSize / 1024 / 1024)} MB）`
-      : '  文件服务 : 未启用（需要信任并启用 files 插件）',
+      : '  文件服务 : 未启用（需要信任并启用 FileTransferServerTool 插件）',
   );
   console.log(
     discovery
