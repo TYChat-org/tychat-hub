@@ -1,13 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { Hub } from '../hub.js';
 import { Store } from '../store.js';
 import { ServerKernel, PLUGIN_DIR_NAME } from '../kernel/kernel.js';
 
 const silent = { debug() {}, info() {}, warn() {}, error() {} };
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 function makeHubDir() {
   const base = join(process.cwd(), 'build', 'tmp');
@@ -303,9 +305,9 @@ test('SDK + 示例插件 PingPong：独立进程收到事件后回复 pong', asy
   mkdirSync(pluginRoot, { recursive: true });
 
   // SDK 与示例插件按部署时的相对位置摆放；示例插件用仓内测试夹具（与官方示例同步，见 check-fixtures）
-  copyDirSync(join(process.cwd(), 'ServerExPlugin', '_sdk'), join(pluginRoot, '_sdk'));
+  copyDirSync(join(REPO_ROOT, 'ServerExPlugin', '_sdk'), join(pluginRoot, '_sdk'));
   copyDirSync(
-    join(process.cwd(), 'test', 'fixtures', 'PingPong'),
+    join(REPO_ROOT, 'test', 'fixtures', 'PingPong'),
     join(pluginRoot, 'PingPong'),
   );
 
