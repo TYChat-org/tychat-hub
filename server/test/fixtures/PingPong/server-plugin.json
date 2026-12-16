@@ -1,0 +1,14 @@
+{
+  "apiVersion": 1,
+  "id": "PingPong",
+  "name": "PingPong（进程外示例）",
+  "version": "1.0.0",
+  "description": "收到 !ping 后回复 pong 的独立进程插件示例",
+  "author": "neolxsky",
+  "runtime": {
+    "type": "process",
+    "entry": "main.mjs"
+  },
+  "permissions": ["ChatSend"],
+  "subscriptions": ["ChatMessageStored"]
+}

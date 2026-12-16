@@ -302,10 +302,10 @@ test('SDK + 示例插件 PingPong：独立进程收到事件后回复 pong', asy
   const pluginRoot = join(hubDir, PLUGIN_DIR_NAME);
   mkdirSync(pluginRoot, { recursive: true });
 
-  // SDK 与示例插件按部署时的相对位置摆放
+  // SDK 与示例插件按部署时的相对位置摆放；示例插件用仓内测试夹具（与官方示例同步，见 check-fixtures）
   copyDirSync(join(process.cwd(), 'ServerExPlugin', '_sdk'), join(pluginRoot, '_sdk'));
   copyDirSync(
-    join(process.cwd(), 'examples', 'ServerExPlugin', 'PingPong'),
+    join(process.cwd(), 'server', 'test', 'fixtures', 'PingPong'),
     join(pluginRoot, 'PingPong'),
   );
 
