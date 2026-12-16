@@ -1,0 +1,262 @@
+/**
+ * server-plugin.json 的解析与校验（XPR-Server S0）。
+ *
+ * 只做纯数据校验，**不执行任何插件代码**。
+ * 校验失败的插件只进入拒绝列表，不影响其它插件与 Hub。
+ */
+
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve } from 'node:path';
+
+/** 契约版本，与 docs/server-plugin-kernel.md 保持一致 */
+export const SERVER_API_VERSION = 1;
+
+/** 清单大小上限 */
+export const MAX_MANIFEST_BYTES = 64 * 1024;
+
+/** v1 允许的权限名（未知权限只警告，不拒绝） */
+export const KNOWN_PERMISSIONS = Object.freeze(
+  new Set([
+    'net.listen',
+    'net.connect',
+    'storage.read',
+    'storage.write',
+    'chat.send',
+    'admin.kick',
+    'admin.ban',
+    'config.read',
+    'config.write',
+    'file.read',
+    'file.write',
+  ]),
+);
+
+/** 管道阶段 */
+export const PIPELINE_STAGES = Object.freeze(new Set(['inbound', 'outbound']));
+
+const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const DEFAULT_ACTIVATE_TIMEOUT_MS = 5000;
+
+/**
+ * 把相对路径解析到插件目录内，越界返回 null。
+ * @param {string} pluginDir
+ * @param {unknown} relPath
+ * @returns {string|null}
+ */
+export function resolveInside(pluginDir, relPath) {
+  if (typeof relPath !== 'string' || relPath.length === 0) return null;
+  if (isAbsolute(relPath)) return null;
+
+  const base = resolve(pluginDir);
+  const abs = resolve(pluginDir, relPath);
+  const rel = relative(base, abs);
+
+  // rel 为空 = 指向目录本身；以 .. 开头 = 越界
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return null;
+  return abs;
+}
+
+/**
+ * 校验一个已解析的清单对象。
+ * @param {unknown} raw
+ * @param {string} pluginDir 插件目录绝对路径
+ * @returns {{valid:boolean, errors:string[], warnings:string[], manifest:object|null}}
+ */
+export function validateManifest(raw, pluginDir) {
+  const errors = [];
+  const warnings = [];
+
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { valid: false, errors: ['清单必须是 JSON 对象'], warnings, manifest: null };
+  }
+
+  // ---- apiVersion ----
+  if (!Number.isInteger(raw.apiVersion)) {
+    errors.push('apiVersion 必须是整数');
+  } else if (raw.apiVersion <= 0) {
+    errors.push('apiVersion 必须为正整数');
+  } else if (raw.apiVersion > SERVER_API_VERSION) {
+    errors.push(`apiVersion ${raw.apiVersion} 高于当前内核支持的 ${SERVER_API_VERSION}`);
+  }
+
+  // ---- 身份 ----
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  if (!ID_RE.test(id)) errors.push('id 非法（1-64 位字母数字、下划线、连字符）');
+
+  const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+  if (!name) errors.push('缺少 name');
+
+  const version = typeof raw.version === 'string' ? raw.version.trim() : '';
+  if (!version) errors.push('缺少 version');
+
+  // ---- runtime ----
+  let runtime = null;
+  if (!raw.runtime || typeof raw.runtime !== 'object' || Array.isArray(raw.runtime)) {
+    errors.push('缺少 runtime');
+  } else {
+    const type = raw.runtime.type;
+    if (type !== 'in-process') {
+      errors.push(`不支持的 runtime.type：${String(type)}（v1 仅支持 in-process）`);
+    }
+
+    const entryAbs = resolveInside(pluginDir, raw.runtime.entry);
+    if (!entryAbs) {
+      errors.push('runtime.entry 非法或越出插件目录');
+    } else if (!existsSync(entryAbs) || !statSync(entryAbs).isFile()) {
+      errors.push('runtime.entry 文件不存在');
+    }
+
+    const timeout = raw.runtime.activateTimeoutMs;
+    runtime = {
+      type: 'in-process',
+      entry: entryAbs ? relative(resolve(pluginDir), entryAbs) : null,
+      activateTimeoutMs:
+        Number.isInteger(timeout) && timeout > 0 ? timeout : DEFAULT_ACTIVATE_TIMEOUT_MS,
+    };
+  }
+
+  // ---- requires ----
+  const serverApi = raw.requires?.serverApi;
+  if (serverApi !== undefined) {
+    if (!Number.isInteger(serverApi) || serverApi <= 0 || serverApi > SERVER_API_VERSION) {
+      errors.push(`requires.serverApi 不受支持：${String(serverApi)}`);
+    }
+  }
+
+  // ---- permissions（未知权限只警告）----
+  const permissions = [];
+  if (raw.permissions !== undefined) {
+    if (!Array.isArray(raw.permissions)) {
+      errors.push('permissions 必须是数组');
+    } else {
+      for (const p of raw.permissions) {
+        if (typeof p !== 'string') {
+          errors.push('permissions 项必须是字符串');
+          continue;
+        }
+        if (KNOWN_PERMISSIONS.has(p)) {
+          if (!permissions.includes(p)) permissions.push(p);
+        } else {
+          warnings.push(`未知权限（已忽略）：${p}`);
+        }
+      }
+    }
+  }
+
+  // ---- subscriptions ----
+  const subscriptions = [];
+  if (raw.subscriptions !== undefined) {
+    if (!Array.isArray(raw.subscriptions)) {
+      errors.push('subscriptions 必须是数组');
+    } else {
+      for (const s of raw.subscriptions) {
+        if (typeof s === 'string' && s.length > 0 && !subscriptions.includes(s)) {
+          subscriptions.push(s);
+        }
+      }
+    }
+  }
+
+  // ---- contributes ----
+  const capabilities = [];
+  const pipelines = [];
+  if (raw.contributes !== undefined) {
+    if (!raw.contributes || typeof raw.contributes !== 'object' || Array.isArray(raw.contributes)) {
+      errors.push('contributes 必须是对象');
+    } else {
+      const c = raw.contributes;
+      if (c.capabilities !== undefined) {
+        if (!Array.isArray(c.capabilities)) {
+          errors.push('contributes.capabilities 必须是数组');
+        } else {
+          for (const cap of c.capabilities) {
+            if (typeof cap === 'string' && cap.length > 0 && !capabilities.includes(cap)) {
+              capabilities.push(cap);
+            }
+          }
+        }
+      }
+
+      if (c.pipelines !== undefined) {
+        if (!Array.isArray(c.pipelines)) {
+          errors.push('contributes.pipelines 必须是数组');
+        } else {
+          for (const p of c.pipelines) {
+            if (!p || typeof p !== 'object' || !PIPELINE_STAGES.has(p.stage)) {
+              errors.push('contributes.pipelines 的 stage 必须是 inbound 或 outbound');
+              continue;
+            }
+            pipelines.push({
+              stage: p.stage,
+              priority: Number.isInteger(p.priority) ? p.priority : 100,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  const manifest = {
+    apiVersion: raw.apiVersion,
+    id,
+    name,
+    version,
+    description: typeof raw.description === 'string' ? raw.description : '',
+    author: typeof raw.author === 'string' ? raw.author : '',
+    runtime,
+    requires: { serverApi: serverApi ?? SERVER_API_VERSION },
+    permissions,
+    subscriptions,
+    contributes: { capabilities, pipelines },
+    dir: resolve(pluginDir),
+  };
+
+  return { valid: errors.length === 0, errors, warnings, manifest };
+}
+
+/**
+ * 读取并校验插件目录下的 server-plugin.json。
+ * @param {string} pluginDir
+ * @returns {{valid:boolean, errors:string[], warnings:string[], manifest:object|null}}
+ */
+export function parseManifestFile(pluginDir) {
+  const path = join(pluginDir, 'server-plugin.json');
+
+  if (!existsSync(path)) {
+    return { valid: false, errors: ['缺少 server-plugin.json'], warnings: [], manifest: null };
+  }
+
+  let size = 0;
+  try {
+    size = statSync(path).size;
+  } catch (err) {
+    return {
+      valid: false,
+      errors: [`无法读取 server-plugin.json：${err.message}`],
+      warnings: [],
+      manifest: null,
+    };
+  }
+  if (size > MAX_MANIFEST_BYTES) {
+    return {
+      valid: false,
+      errors: [`server-plugin.json 超过 ${MAX_MANIFEST_BYTES} 字节`],
+      warnings: [],
+      manifest: null,
+    };
+  }
+
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync(path, 'utf8'));
+  } catch (err) {
+    return {
+      valid: false,
+      errors: [`server-plugin.json 不是合法 JSON：${err.message}`],
+      warnings: [],
+      manifest: null,
+    };
+  }
+
+  return validateManifest(raw, pluginDir);
+}
