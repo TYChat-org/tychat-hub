@@ -16,6 +16,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+import { ServerEventBus } from './event-bus.js';
+import { ServerPipeline } from './pipeline.js';
 import { parseManifestFile } from './manifest.js';
 
 export const PLUGIN_DIR_NAME = 'ServerExPlugin';
@@ -95,6 +97,10 @@ export class ServerKernel extends EventEmitter {
   #hub;
   /** @type {any} Store 实例（可选；用于 host.store 受限查询） */
   #store;
+  /** @type {ServerEventBus} */
+  #bus;
+  /** @type {ServerPipeline} */
+  #pipeline;
 
   /**
    * @param {{hubDir: string, hub?: object, store?: object, logger?: object}} options
@@ -110,6 +116,33 @@ export class ServerKernel extends EventEmitter {
     this.#logger = logger || silentLogger;
     this.#hub = hub;
     this.#store = store;
+    this.#bus = new ServerEventBus({ logger: this.#logger });
+    this.#pipeline = new ServerPipeline({ logger: this.#logger });
+  }
+
+  /** 事件总线（供 Hub 发布事件 / 诊断） */
+  get bus() {
+    return this.#bus;
+  }
+
+  /** 管道（供 Hub 调用 / 诊断） */
+  get pipeline() {
+    return this.#pipeline;
+  }
+
+  /** 发布一条事件（由 Hub 调用；异步派发给订阅者） */
+  publish(topic, payload) {
+    this.#bus.publish(topic, payload);
+  }
+
+  /**
+   * 执行一段消息管道（由 Hub 调用）。
+   * @param {'inbound'|'outbound'} stage
+   * @param {any} message
+   * @param {number} [budgetMs=50]
+   */
+  runPipeline(stage, message, budgetMs = 50) {
+    return this.#pipeline.run(stage, message, budgetMs);
   }
 
   /** ServerExPlugin 目录的绝对路径 */
@@ -298,6 +331,9 @@ export class ServerKernel extends EventEmitter {
 
     entry.state = 'Stopped';
     entry.module = null;
+    // 撤销该插件的全部贡献：事件订阅与管道
+    this.#bus.unsubscribePlugin(id);
+    this.#pipeline.unregisterPlugin(id);
     this.#emitState(entry, null);
     return true;
   }
@@ -380,6 +416,37 @@ export class ServerKernel extends EventEmitter {
         name: hub?.serverName ?? '',
         onlineCount: hub?.onlineCount ?? 0,
       }),
+
+      /**
+       * 订阅事件主题。必须在清单 `subscriptions` 中声明，否则抛错。
+       * @returns {()=>void} 取消订阅
+       */
+      on: (topic, fn) => {
+        if (!entry.manifest.subscriptions.includes(topic)) {
+          throw new Error(`事件主题未在清单 subscriptions 中声明：${topic}`);
+        }
+        if (typeof fn !== 'function') throw new TypeError('事件 handler 必须是函数');
+        return this.#bus.on(id, topic, fn);
+      },
+
+      /** 取消本插件在某主题上的全部订阅 */
+      off: (topic) => {
+        this.#bus.off(id, topic);
+      },
+
+      /**
+       * 注册管道处理器。阶段必须在清单 `contributes.pipelines` 中声明，否则抛错。
+       * @param {'inbound'|'outbound'} stage
+       * @param {(message:any)=>({action:string, message?:any}|void)} fn
+       */
+      onPipeline: (stage, fn) => {
+        const decl = entry.manifest.contributes.pipelines.find((p) => p.stage === stage);
+        if (!decl) {
+          throw new Error(`管道阶段未在清单 contributes.pipelines 中声明：${stage}`);
+        }
+        if (typeof fn !== 'function') throw new TypeError('管道 handler 必须是函数');
+        this.#pipeline.register(id, stage, decl.priority, fn);
+      },
 
       /**
        * 以系统身份往频道发一条消息。需要 `chat.send` 权限。

@@ -4,6 +4,8 @@
  */
 
 export { ServerKernel, PLUGIN_DIR_NAME, PermissionError } from './kernel.js';
+export { ServerEventBus } from './event-bus.js';
+export { ServerPipeline } from './pipeline.js';
 export {
   SERVER_API_VERSION,
   MAX_MANIFEST_BYTES,

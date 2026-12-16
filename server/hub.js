@@ -13,7 +13,7 @@
 import net from 'node:net';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   DEAD_TIMEOUT_MS,
@@ -28,6 +28,7 @@ import {
 import { FrameDecoder, encodeFrame, ProtocolError } from './frame.js';
 import { Discovery } from './discovery.js';
 import { FileService, DEFAULT_FILE_DIR } from './files.js';
+import { ServerKernel } from './kernel/index.js';
 import {
   dmChannelId,
   isChannelTarget,
@@ -73,7 +74,11 @@ export class Hub {
   #bind;
   #deadTimeoutMs;
   #fileService = null;
+  /** @type {any} XPR-Server 内核（可选；未接入时所有事件/管道调用都是空操作） */
+  #kernel = null;
   #sweeper = null;
+  /** chat.send 串行队列：保证带插件管道的 async 处理不会乱序 */
+  #chatQueue = Promise.resolve();
   #log;
   /** 启动时间戳，用于统计运行时长 */
   #startedAt = 0;
@@ -106,6 +111,7 @@ export class Hub {
     bind = '0.0.0.0',
     deadTimeoutMs = DEAD_TIMEOUT_MS,
     fileService = null,
+    kernel = null,
     logger = console,
     banFile = '',
   } = {}) {
@@ -120,9 +126,15 @@ export class Hub {
     this.#bind = bind;
     this.#deadTimeoutMs = deadTimeoutMs;
     this.#fileService = fileService;
+    this.#kernel = kernel;
     this.#log = logger;
     this.#banFile = banFile;
     this.#loadBans();
+  }
+
+  /** 接入 XPR-Server 内核（供 main() 在 hub 构造后设置） */
+  setKernel(kernel) {
+    this.#kernel = kernel;
   }
 
   get port() {
@@ -453,10 +465,16 @@ export class Hub {
     this.#sweeper.unref?.();
 
     this.#log.info(`[hub] 监听 ${this.#bind}:${this.#port}  (${this.#serverName}, ${this.#serverId})`);
+    this.#kernel?.publish('server.ready', {
+      port: this.#port,
+      serverId: this.#serverId,
+      name: this.#serverName,
+    });
     return this.#port;
   }
 
   async close() {
+    this.#kernel?.publish('server.stopping', { reason: 'close' });
     if (this.#sweeper) {
       clearInterval(this.#sweeper);
       this.#sweeper = null;
@@ -576,7 +594,13 @@ export class Hub {
 
     switch (env.type) {
       case MSG.CHAT_SEND:
-        this.#onChatSend(client, env);
+        // 串行处理：管道是 async 的，不能让同一连接的两条消息交错落库
+        this.#chatQueue = this.#chatQueue
+          .then(() => this.#onChatSend(client, env))
+          .catch((err) => {
+            this.#log.error('[hub] chat.send 处理异常', err);
+            this.#sendError(client, ERR.SERVER_ERROR, '服务端处理失败', env.id);
+          });
         break;
       case MSG.SYNC_PULL:
         this.#onSyncPull(client, env);
@@ -709,15 +733,16 @@ export class Hub {
     );
 
     this.#broadcastPresence();
+    this.#kernel?.publish('user.joined', { userId: user.id, name: user.name });
   }
 
   // =========================================================================
   // 聊天
   // =========================================================================
 
-  #onChatSend(client, env) {
+  async #onChatSend(client, env) {
     const body = env.body ?? {};
-    const kind = typeof body.kind === 'string' ? body.kind : 'text';
+    let kind = typeof body.kind === 'string' ? body.kind : 'text';
 
     /** @type {{kind:string, text?:string, file?:object}} */
     let storedBody;
@@ -795,6 +820,38 @@ export class Hub {
       return;
     }
 
+    // ---- inbound 管道（S3）：校验通过、落库之前 ----
+    // 插件可 pass / drop（回错误、不落库）/ replace（只允许把文本改成合法文本）
+    if (this.#kernel) {
+      const inbound = await this.#kernel.runPipeline('inbound', {
+        id: env.id,
+        from: client.userId,
+        to,
+        channel,
+        target,
+        kind,
+        body: storedBody,
+      });
+
+      if (inbound.action === 'drop') {
+        this.#sendError(client, ERR.BAD_FRAME, '消息被插件拦截', env.id);
+        return;
+      }
+      if (inbound.action === 'replace' && inbound.message && typeof inbound.message === 'object') {
+        const rb = inbound.message.body;
+        if (
+          rb &&
+          typeof rb === 'object' &&
+          typeof rb.text === 'string' &&
+          rb.text.length > 0 &&
+          rb.text.length <= MAX_TEXT_LEN
+        ) {
+          storedBody = { kind: 'text', text: rb.text };
+          kind = 'text';
+        }
+      }
+    }
+
     let result;
     try {
       result = this.#store.appendMessage({
@@ -812,6 +869,8 @@ export class Hub {
       return;
     }
 
+    this.#kernel?.publish('chat.message.stored', result.message);
+
     // 先 ack，保证发送方拿到权威 seq
     this.#send(
       client,
@@ -821,8 +880,21 @@ export class Hub {
       }),
     );
 
+    // ---- outbound 管道（S3）：落库之后、扇出之前 ----
+    let out = result.message;
+    if (this.#kernel) {
+      const outbound = await this.#kernel.runPipeline('outbound', out);
+      if (outbound.action === 'drop') {
+        return; // 已 ack、已落库，只是不扇出
+      }
+      if (outbound.action === 'replace' && outbound.message && typeof outbound.message === 'object') {
+        out = { ...out, body: outbound.message.body ?? out.body };
+      }
+    }
+
+    this.#kernel?.publish('chat.message.broadcast', out);
+
     // 再扇出（含发送者，客户端按 id 去重）
-    const out = result.message;
     if (target === 'user') {
       const peerId = to;
       for (const c of this.#clients) {
@@ -926,6 +998,7 @@ export class Hub {
     for (const c of this.#clients) {
       if (c.state === STATE.AUTHED && !c.closed) this.#send(c, env);
     }
+    this.#kernel?.publish('presence.changed', { users });
   }
 
   // =========================================================================
@@ -1001,6 +1074,7 @@ export class Hub {
 
     if (client.userId) {
       this.#log.info(`[hub] - ${client.userId} (${reason})`);
+      this.#kernel?.publish('user.left', { userId: client.userId });
       this.#broadcastPresence();
     } else {
       this.#log.info(`[hub] - ${client.id.slice(0, 8)} (${reason})`);
@@ -1070,6 +1144,23 @@ async function main() {
     banFile: join(dirname(dbPath), 'bans.json'),
   });
 
+  // XPR-Server 插件：目录在 Hub 安装目录下（server/ 的上一级 / ServerExPlugin）
+  const hubDir = dirname(dirname(fileURLToPath(import.meta.url)));
+  const kernel = new ServerKernel({ hubDir, hub, store, logger: console });
+  hub.setKernel(kernel);
+
+  const pluginCount = await kernel.scan();
+  if (pluginCount > 0) {
+    const results = await kernel.activateAll();
+    const failed = results.filter((r) => !r.ok);
+    console.log(
+      `  插件     : ${pluginCount} 个` +
+        (failed.length ? `（${failed.length} 个失败：${failed.map((r) => r.id).join(', ')}）` : ''),
+    );
+  } else {
+    console.log('  插件     : 无（ServerExPlugin 为空或不存在）');
+  }
+
   await hub.start();
 
   const httpPort = Number(args.httpPort ?? hub.port + 1);
@@ -1120,6 +1211,7 @@ async function main() {
     if (closing) return;
     closing = true;
     console.log(`\n收到 ${sig}，正在关闭 ...`);
+    await kernel.stopAll();
     if (discovery) await discovery.stop();
     await fileService.stop();
     await hub.close();

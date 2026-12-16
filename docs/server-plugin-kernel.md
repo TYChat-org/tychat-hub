@@ -195,6 +195,9 @@ Discovered → Validated → Armed → Starting ──activate()──▶ Active
 **派发规则**：异步投递（`setImmediate` 入队），单回调异常不打断其它订阅者；
 未订阅的主题不派发；插件 `Stopped` 后自动退订。
 
+**S3 实现状态（2026-12-16）**：已由 Hub 发布的事件——`server.ready`、`server.stopping`、`user.joined`、`user.left`、`presence.changed`、`chat.message.stored`、`chat.message.broadcast`。
+暂未发布：`conn.opened` / `conn.closed`、`chat.message.inbound`（落库前）、`file.uploaded` / `file.deleted`（文件服务尚未迁成插件）、`plugin.error`。
+
 ---
 
 ## 9. 管道（服务端）
@@ -320,7 +323,7 @@ host.capabilities()         // 当前已注册能力
 | **S0** ✅ | 清单解析 + 扫描 + 校验 + 拒绝记录（不加载） | 空目录/坏 JSON/缺字段/路径穿越 全部拒绝且不影响 Hub。**已完成 2026-12-16**：`server/kernel/{manifest,kernel,index}.js`，`kernel.test.js` 16 项 |
 | **S1** ✅ | 进程内加载器：`activate`/`deactivate`、超时、状态机、错误隔离、日志 | 一个抛异常的插件不影响其它插件；Hub 不崩。**已完成 2026-12-16**：`activate/deactivate/activateAll/stopAll` + 最小 host + 状态事件，`kernel-lifecycle.test.js` 11 项 |
 | **S2** ✅ | HostApi 核心：`log`、`send`、受限 `store` 查询、`config` + 权限强制 | 插件能发系统消息、读频道列表。**已完成 2026-12-16**：`host.info/send/store.*/config.get|set`；缺权限抛 `PermissionError`（`code=PERMISSION_DENIED`）；`kernel-host-api.test.js` 10 项。**`sendTo` 未做**——Hub 尚无公开的定向发送接口，留待 S3 |
-| **S3** | EventBus + 管道（inbound/outbound，预算、drop/replace） | 一个"!ping → pong"服务端机器人插件跑通 |
+| **S3** ✅ | EventBus + 管道（inbound/outbound，预算、drop/replace） | 一个"!ping → pong"服务端机器人插件跑通。**已完成 2026-12-16**：`event-bus.js` / `pipeline.js`；`host.on/off/onPipeline`（未声明即抛错）；`hub.js` 的 `#onChatSend` 接入 inbound/outbound 管道并改 async + 串行队列；已发布事件见下 |
 | **S4** | 能力注册表 + 权限审计 + 清单哈希信任 + 依赖检查 | 未授权调用被打日志；清单变更要求重新确认 |
 | **S5** | 把 `files.js` 迁成 `files` 插件；`auth.ok` 字段保持兼容 | 断点续传、token 撤销、多客户端并发仍通过现有测试 |
 | **S6** | 进程外插件形态（stdio JSON-RPC，对齐客户端 XPR 协议） | 一个独立 node 进程插件能收发事件 |
