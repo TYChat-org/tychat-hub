@@ -4,9 +4,9 @@
  * 内核用当前 Node 运行时 spawn 插件的入口脚本，通过 stdio 上的
  * NDJSON（每行一个 JSON）JSON-RPC 2.0 通信：
  *
- *   内核 → 插件（请求）：{jsonrpc:"2.0", id, method:"hello"|"activate"|"deactivate"|"pipeline", params}
- *   插件 → 内核（请求）：{jsonrpc:"2.0", id, method:"host.call", params:{method, args}}
- *   内核 → 插件（通知）：{jsonrpc:"2.0", method:"event", params:{topic, payload}}
+ *   内核 → 插件（请求）：{jsonrpc:"2.0", id, method:"Hello"|"Activate"|"Deactivate"|"Pipeline", params}
+ *   插件 → 内核（请求）：{jsonrpc:"2.0", id, method:"HostCall", params:{method, args}}
+ *   内核 → 插件（通知）：{jsonrpc:"2.0", method:"Event", params:{topic, payload}}
  *   响应：{jsonrpc:"2.0", id, result} 或 {jsonrpc:"2.0", id, error:{code, message}}
  *
  * 为什么是进程外：崩溃只死自己、可跨语言；代价是每次 HostApi 调用是一次 IPC 往返，
@@ -85,7 +85,7 @@ export class ProcessHost {
     return this.#pluginId;
   }
 
-  /** 注册 host.call 分发器（内核实现） */
+  /** 注册 HostCall 分发器（内核实现） */
   onHostCall(handler) {
     this.#hostCallHandler = handler;
   }
@@ -262,7 +262,7 @@ export class ProcessHost {
   #handleMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
 
-    // 插件发来的请求（host.call）
+    // 插件发来的请求（HostCall）
     if (msg.id !== undefined && msg.method !== undefined) {
       this.#handleIncomingRequest(msg);
       return;
@@ -287,11 +287,11 @@ export class ProcessHost {
 
   async #handleIncomingRequest(msg) {
     try {
-      if (msg.method !== 'host.call') {
+      if (msg.method !== 'HostCall') {
         throw new Error(`未知插件请求：${msg.method}`);
       }
       if (!this.#hostCallHandler) {
-        throw new Error('host.call 尚未就绪');
+        throw new Error('HostCall 尚未就绪');
       }
       const p = msg.params ?? {};
       const result = await this.#hostCallHandler(

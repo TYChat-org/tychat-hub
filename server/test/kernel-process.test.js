@@ -73,7 +73,7 @@ function callHost(method, args) {
   const id = nextId++;
   return new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject });
-    write({ jsonrpc: '2.0', id, method: 'host.call', params: { method, args } });
+    write({ jsonrpc: '2.0', id, method: 'HostCall', params: { method, args } });
   });
 }
 
@@ -93,12 +93,12 @@ rl.on('line', (line) => {
     return;
   }
 
-  if (msg.method === 'hello') {
+  if (msg.method === 'Hello') {
     write({ jsonrpc: '2.0', id: msg.id, result: ${helloResult} });
     return;
   }
 
-  if (msg.method === 'activate') {
+  if (msg.method === 'Activate') {
     (async () => {
       ${activateBody}
       write({ jsonrpc: '2.0', id: msg.id, result: { ok: true } });
@@ -108,12 +108,12 @@ rl.on('line', (line) => {
     return;
   }
 
-  if (msg.method === 'deactivate') {
+  if (msg.method === 'Deactivate') {
     write({ jsonrpc: '2.0', id: msg.id, result: { ok: true } });
     return;
   }
 
-  if (msg.method === 'pipeline') {
+  if (msg.method === 'Pipeline') {
     const { stage, message } = msg.params ?? {};
     (async () => {
       ${pipelineBody}
@@ -125,7 +125,7 @@ rl.on('line', (line) => {
     return;
   }
 
-  if (msg.method === 'event') {
+  if (msg.method === 'Event') {
     const { topic, payload } = msg.params ?? {};
     const fn = eventHandlers.get(topic);
     if (!fn) return;
@@ -160,9 +160,9 @@ test('进程外插件：hello 握手 + activate + 通过 host.call 发系统消�
     hubDir,
     'worker',
     {
-      activateBody: `await callHost('send', ['#general', 'hello-from-process']);`,
+      activateBody: `await callHost('Send', ['#general', 'hello-from-process']);`,
     },
-    { permissions: ['chat.send'] },
+    { permissions: ['ChatSend'] },
   );
 
   const kernel = new ServerKernel({ hubDir, hub, store, trustPolicy: 'off', logger: silent });
@@ -187,12 +187,12 @@ test('进程外插件：内核 publish 事件 → 插件收到 event 通知并�
     'worker',
     {
       activateBody: `
-        onEvent('chat.message.stored', (payload) => {
-          if (payload?.body?.text === '!ping') callHost('send', ['#general', 'pong']);
+        onEvent('ChatMessageStored', (payload) => {
+          if (payload?.body?.text === '!ping') callHost('Send', ['#general', 'pong']);
         });
       `,
     },
-    { permissions: ['chat.send'], subscriptions: ['chat.message.stored'] },
+    { permissions: ['ChatSend'], subscriptions: ['ChatMessageStored'] },
   );
 
   const kernel = new ServerKernel({ hubDir, hub, store, trustPolicy: 'off', logger: silent });
@@ -200,7 +200,7 @@ test('进程外插件：内核 publish 事件 → 插件收到 event 通知并�
     await kernel.scan();
     assert.equal(await kernel.activate('worker'), true);
 
-    kernel.publish('chat.message.stored', { body: { kind: 'text', text: '!ping' } });
+    kernel.publish('ChatMessageStored', { body: { kind: 'text', text: '!ping' } });
     await waitUntil(() => store.lastMessage('#general')?.body?.text === 'pong');
   } finally {
     await teardown(kernel, store);
@@ -215,12 +215,12 @@ test('进程外插件：管道请求经 RPC 往返，可 drop', async () => {
     'worker',
     {
       pipelineBody: `
-        if (stage === 'inbound' && message?.body?.text === 'bad') {
+        if (stage === 'Inbound' && message?.body?.text === 'bad') {
           return { action: 'drop' };
         }
       `,
     },
-    { contributes: { pipelines: [{ stage: 'inbound', priority: 10 }] } },
+    { contributes: { pipelines: [{ stage: 'Inbound', priority: 10 }] } },
   );
 
   const kernel = new ServerKernel({ hubDir, hub, store, trustPolicy: 'off', logger: silent });
@@ -228,11 +228,11 @@ test('进程外插件：管道请求经 RPC 往返，可 drop', async () => {
     await kernel.scan();
     assert.equal(await kernel.activate('worker'), true);
 
-    const res = await kernel.runPipeline('inbound', { body: { text: 'bad' } }, 3000);
+    const res = await kernel.runPipeline('Inbound', { body: { text: 'bad' } }, 3000);
     assert.equal(res.action, 'drop');
     assert.equal(res.decidedBy, 'worker');
 
-    const pass = await kernel.runPipeline('inbound', { body: { text: 'ok' } }, 3000);
+    const pass = await kernel.runPipeline('Inbound', { body: { text: 'ok' } }, 3000);
     assert.equal(pass.action, 'pass');
   } finally {
     await teardown(kernel, store);
@@ -297,7 +297,7 @@ test('进程外插件调用不在白名单的 HostApi 方法会被拒绝', async
   }
 });
 
-test('SDK + 示例插件 pingpong：独立进程收到事件后回复 pong', async () => {
+test('SDK + 示例插件 PingPong：独立进程收到事件后回复 pong', async () => {
   const hubDir = makeHubDir();
   const pluginRoot = join(hubDir, PLUGIN_DIR_NAME);
   mkdirSync(pluginRoot, { recursive: true });
@@ -305,8 +305,8 @@ test('SDK + 示例插件 pingpong：独立进程收到事件后回复 pong', asy
   // SDK 与示例插件按部署时的相对位置摆放
   copyDirSync(join(process.cwd(), 'ServerExPlugin', '_sdk'), join(pluginRoot, '_sdk'));
   copyDirSync(
-    join(process.cwd(), 'examples', 'ServerExPlugin', 'pingpong'),
-    join(pluginRoot, 'pingpong'),
+    join(process.cwd(), 'examples', 'ServerExPlugin', 'PingPong'),
+    join(pluginRoot, 'PingPong'),
   );
 
   const { store, hub } = makeHub();
@@ -314,13 +314,13 @@ test('SDK + 示例插件 pingpong：独立进程收到事件后回复 pong', asy
   try {
     await kernel.scan();
     // 插件目录 _sdk 以下划线开头，必须被扫描跳过
-    assert.ok(kernel.find('pingpong'));
+    assert.ok(kernel.find('PingPong'));
     assert.equal(kernel.has('_sdk'), false);
 
-    assert.equal(await kernel.activate('pingpong'), true);
-    assert.equal(kernel.stateOf('pingpong'), 'Active');
+    assert.equal(await kernel.activate('PingPong'), true);
+    assert.equal(kernel.stateOf('PingPong'), 'Active');
 
-    kernel.publish('chat.message.stored', {
+    kernel.publish('ChatMessageStored', {
       to: '#general',
       body: { kind: 'text', text: '!ping' },
     });
@@ -357,14 +357,14 @@ test('进程外插件进程的 cwd 是插件目录，env 只继承白名单', as
     'worker',
     {
       activateBody: `
-        await callHost('send', ['#general', [
+        await callHost('Send', ['#general', [
           process.cwd(),
           process.env.TYCHAT_TEST_SECRET ?? 'absent',
           process.env.TYCHAT_PLUGIN_ID ?? '',
         ].join('|')]);
       `,
     },
-    { permissions: ['chat.send'] },
+    { permissions: ['ChatSend'] },
   );
 
   const kernel = new ServerKernel({ hubDir, hub, store, trustPolicy: 'off', logger: silent });

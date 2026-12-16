@@ -66,7 +66,7 @@ test('host.info() 反映 Hub 的公开信息', async () => {
 
 test('host.send() 以系统身份发消息（需要 chat.send）', async () => {
   const hubDir = makeHubDir();
-  writePlugin(hubDir, 'sender', manifest('sender', ['chat.send']), `
+  writePlugin(hubDir, 'sender', manifest('sender', ['ChatSend']), `
     export function activate(host) {
       globalThis.__xprsSend = host.send('#general', '来自插件');
     }
@@ -137,7 +137,7 @@ test('host.store 只读查询需要 storage.read，缺权限时拒绝', async ()
 
 test('声明 storage.read 后可读取频道与成员', async () => {
   const hubDir = makeHubDir();
-  writePlugin(hubDir, 'reader', manifest('reader', ['storage.read']), `
+  writePlugin(hubDir, 'reader', manifest('reader', ['StorageRead']), `
     export function activate(host) {
       globalThis.__xprsChannels = host.store.listChannels();
       globalThis.__xprsMembers = host.store.listMembers('#general');
@@ -162,7 +162,7 @@ test('声明 storage.read 后可读取频道与成员', async () => {
 
 test('config.get/set 读写并持久化到磁盘', async () => {
   const hubDir = makeHubDir();
-  writePlugin(hubDir, 'cfg', manifest('cfg', ['config.read', 'config.write']), `
+  writePlugin(hubDir, 'cfg', manifest('cfg', ['ConfigRead', 'ConfigWrite']), `
     export function activate(host) {
       host.config.set('greeting', 'hello');
       globalThis.__xprsCfg = host.config.get('greeting');
@@ -177,7 +177,7 @@ test('config.get/set 读写并持久化到磁盘', async () => {
 
   // 重新创建一个内核读同一个 hubDir：配置应已落盘
   writePlugin(hubDir, 'cfg2', {
-    ...manifest('cfg2', ['config.read']),
+    ...manifest('cfg2', ['ConfigRead']),
     // cfg2 读的是自己的配置，这里改为验证文件存在即可
   }, `
     export function activate() {}
@@ -195,7 +195,7 @@ test('config.get/set 读写并持久化到磁盘', async () => {
 
 test('未声明 config.write 时 config.set 抛 PERMISSION_DENIED', async () => {
   const hubDir = makeHubDir();
-  writePlugin(hubDir, 'cfgdenied', manifest('cfgdenied', ['config.read']), `
+  writePlugin(hubDir, 'cfgdenied', manifest('cfgdenied', ['ConfigRead']), `
     export function activate(host) {
       try {
         host.config.set('a', 1);
@@ -241,7 +241,7 @@ test('host.log 写入注入的 logger 且带插件前缀', async () => {
 
 test('未接入 Store 时 host.store 给出明确错误', async () => {
   const hubDir = makeHubDir();
-  writePlugin(hubDir, 'nostore', manifest('nostore', ['storage.read']), `
+  writePlugin(hubDir, 'nostore', manifest('nostore', ['StorageRead']), `
     export function activate(host) {
       try {
         host.store.listChannels();

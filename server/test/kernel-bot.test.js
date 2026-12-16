@@ -72,15 +72,15 @@ test('inbound 管道：!ping 被机器人换成 pong，原消息不落库', asyn
     {
       apiVersion: 1,
       id: 'bot',
-      name: 'pingpong',
+      name: 'PingPong',
       version: '1.0.0',
       runtime: { type: 'in-process', entry: 'main.mjs' },
-      permissions: ['chat.send'],
-      contributes: { pipelines: [{ stage: 'inbound', priority: 10 }] },
+      permissions: ['ChatSend'],
+      contributes: { pipelines: [{ stage: 'Inbound', priority: 10 }] },
     },
     `
     export function activate(host) {
-      host.onPipeline('inbound', (msg) => {
+      host.onPipeline('Inbound', (msg) => {
         if (msg.body?.kind === 'text' && msg.body.text === '!ping') {
           host.send(msg.channel, 'pong');
           return { action: 'drop' };
@@ -118,11 +118,11 @@ test('inbound 管道 drop 时给发送方回错误', async () => {
       name: 'blocker',
       version: '1.0.0',
       runtime: { type: 'in-process', entry: 'main.mjs' },
-      contributes: { pipelines: [{ stage: 'inbound', priority: 10 }] },
+      contributes: { pipelines: [{ stage: 'Inbound', priority: 10 }] },
     },
     `
     export function activate(host) {
-      host.onPipeline('inbound', (msg) => {
+      host.onPipeline('Inbound', (msg) => {
         if (msg.body?.text === '!blocked') return { action: 'drop' };
         return { action: 'pass' };
       });
@@ -157,12 +157,12 @@ test('事件：!echo hi → stored 事件触发机器人回 echo: hi', async () 
       name: 'echo',
       version: '1.0.0',
       runtime: { type: 'in-process', entry: 'main.mjs' },
-      permissions: ['chat.send'],
-      subscriptions: ['chat.message.stored'],
+      permissions: ['ChatSend'],
+      subscriptions: ['ChatMessageStored'],
     },
     `
     export function activate(host) {
-      host.on('chat.message.stored', (msg) => {
+      host.on('ChatMessageStored', (msg) => {
         if (msg.body?.kind === 'text' && msg.body.text === '!echo hi') {
           host.send(msg.to, 'echo: hi');
         }
@@ -198,11 +198,11 @@ test('outbound 管道：!upper hello 广播变成 HELLO', async () => {
       name: 'upper',
       version: '1.0.0',
       runtime: { type: 'in-process', entry: 'main.mjs' },
-      contributes: { pipelines: [{ stage: 'outbound', priority: 10 }] },
+      contributes: { pipelines: [{ stage: 'Outbound', priority: 10 }] },
     },
     `
     export function activate(host) {
-      host.onPipeline('outbound', (msg) => {
+      host.onPipeline('Outbound', (msg) => {
         if (msg.body?.kind === 'text' && msg.body.text.startsWith('!upper ')) {
           return {
             action: 'replace',

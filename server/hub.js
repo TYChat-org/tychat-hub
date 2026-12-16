@@ -139,11 +139,11 @@ export class Hub {
   /**
    * 当前生效的文件服务提供者：
    *   1. 构造参数 fileService（测试注入的覆盖）
-   *   2. 内核能力 file.transfer（正常路径：FileTransferServerTool 插件提供）
+   *   2. 内核能力 FileTransfer（正常路径：FileTransferServerTool 插件提供）
    */
   #file() {
     if (this.#fileService) return this.#fileService;
-    return this.#kernel?.capability?.('file.transfer') ?? null;
+    return this.#kernel?.capability?.('FileTransfer') ?? null;
   }
 
   get port() {
@@ -476,7 +476,7 @@ export class Hub {
     this.#sweeper.unref?.();
 
     this.#log.info(`[hub] 监听 ${this.#bind}:${this.#port}  (${this.#serverName}, ${this.#serverId})`);
-    this.#kernel?.publish('server.ready', {
+    this.#kernel?.publish('ServerReady', {
       port: this.#port,
       serverId: this.#serverId,
       name: this.#serverName,
@@ -485,7 +485,7 @@ export class Hub {
   }
 
   async close() {
-    this.#kernel?.publish('server.stopping', { reason: 'close' });
+    this.#kernel?.publish('ServerStopping', { reason: 'close' });
     if (this.#sweeper) {
       clearInterval(this.#sweeper);
       this.#sweeper = null;
@@ -745,7 +745,7 @@ export class Hub {
     );
 
     this.#broadcastPresence();
-    this.#kernel?.publish('user.joined', { userId: user.id, name: user.name });
+    this.#kernel?.publish('UserJoined', { userId: user.id, name: user.name });
   }
 
   // =========================================================================
@@ -849,7 +849,7 @@ export class Hub {
     // ---- inbound 管道（S3）：校验通过、落库之前 ----
     // 插件可 pass / drop（回错误、不落库）/ replace（只允许把文本改成合法文本）
     if (this.#kernel) {
-      const inbound = await this.#kernel.runPipeline('inbound', {
+      const inbound = await this.#kernel.runPipeline('Inbound', {
         id: env.id,
         from: client.userId,
         to,
@@ -895,7 +895,7 @@ export class Hub {
       return;
     }
 
-    this.#kernel?.publish('chat.message.stored', this.#projectMessage(result.message));
+    this.#kernel?.publish('ChatMessageStored', this.#projectMessage(result.message));
 
     // 先 ack，保证发送方拿到权威 seq
     this.#send(
@@ -909,7 +909,7 @@ export class Hub {
     // ---- outbound 管道（S3）：落库之后、扇出之前 ----
     let out = result.message;
     if (this.#kernel) {
-      const outbound = await this.#kernel.runPipeline('outbound', out);
+      const outbound = await this.#kernel.runPipeline('Outbound', out);
       if (outbound.action === 'drop') {
         return; // 已 ack、已落库，只是不扇出
       }
@@ -929,7 +929,7 @@ export class Hub {
       }
     }
 
-    this.#kernel?.publish('chat.message.broadcast', this.#projectMessage(out));
+    this.#kernel?.publish('ChatMessageBroadcast', this.#projectMessage(out));
 
     // 再扇出（含发送者，客户端按 id 去重）
     if (target === 'user') {
@@ -1035,7 +1035,7 @@ export class Hub {
     for (const c of this.#clients) {
       if (c.state === STATE.AUTHED && !c.closed) this.#send(c, env);
     }
-    this.#kernel?.publish('presence.changed', { users });
+    this.#kernel?.publish('PresenceChanged', { users });
   }
 
   // =========================================================================
@@ -1112,7 +1112,7 @@ export class Hub {
 
     if (client.userId) {
       this.#log.info(`[hub] - ${client.userId} (${reason})`);
-      this.#kernel?.publish('user.left', { userId: client.userId });
+      this.#kernel?.publish('UserLeft', { userId: client.userId });
       this.#broadcastPresence();
     } else {
       this.#log.info(`[hub] - ${client.id.slice(0, 8)} (${reason})`);
@@ -1204,9 +1204,9 @@ async function main() {
 
   await hub.start();
 
-  // 文件服务由 FileTransferServerTool 插件提供（file.transfer 能力）；未信任/未启用时跳过
+  // 文件服务由 FileTransferServerTool 插件提供（FileTransfer 能力）；未信任/未启用时跳过
   const httpPort = Number(args.httpPort ?? hub.port + 1);
-  const fileProvider = kernel.capability('file.transfer');
+  const fileProvider = kernel.capability('FileTransfer');
   if (fileProvider) {
     await fileProvider.start(httpPort, {
       maxSize: Number(args.maxFileSize ?? 200 * 1024 * 1024),
@@ -1235,7 +1235,7 @@ async function main() {
   console.log(`  TYChat Hub  ·  ${name}`);
   console.log(line);
   console.log(`  监听地址 : ${bind}:${hub.port}`);
-  const fp = kernel.capability('file.transfer');
+  const fp = kernel.capability('FileTransfer');
   console.log(
     fp && fp.port > 0
       ? `  文件服务 : HTTP ${fp.port}（上限 ${Math.round(fp.maxSize / 1024 / 1024)} MB）`
@@ -1266,7 +1266,7 @@ async function main() {
 
     // 先广播 server.stopping 并让事件队列派发完，再停插件；
     // 否则 stopAll 会先撤销订阅，插件永远收不到停止通知。
-    kernel.publish('server.stopping', { reason: sig });
+    kernel.publish('ServerStopping', { reason: sig });
     await new Promise((resolve) => setImmediate(resolve));
 
     await kernel.stopAll();

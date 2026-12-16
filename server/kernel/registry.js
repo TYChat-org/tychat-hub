@@ -1,7 +1,7 @@
 /**
  * 能力注册表（XPR-Server S4）。
  *
- * 插件在清单 `contributes.capabilities` 里声明自己提供的能力（如 file.transfer、
+ * 插件在清单 `contributes.capabilities` 里声明自己提供的能力（如 FileTransfer、
  * transport.websocket）。激活时登记、停用时撤销；插件只能查询当前有哪些能力，
  * 内核不做业务判断。
  */

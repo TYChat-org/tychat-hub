@@ -31,7 +31,7 @@
    不认识「文件」「机器人」「命令」。
 2. **清单是数据，不是代码**：扫描不执行任何插件代码；加载必须过校验。
 3. **一切贡献可撤销**：插件停用/崩溃/卸载后，事件订阅、管道、HTTP 路由、能力声明全部回滚。
-4. **事件只描述事实**：发 `chat.message.stored`，不发「请处理敏感词」。
+4. **事件只描述事实**：发 `ChatMessageStored`，不发「请处理敏感词」。
 5. **契约先于实现**：清单字段与 HostApi 方法先进文档，再写代码。
 
 ---
@@ -62,7 +62,7 @@
 
 **故障隔离（进程内能做的）**：
 - `activate()` 包 `try/catch` + 超时（默认 5s），失败标 `Failed`，不影响其它插件。
-- 事件/管道回调同样 `try/catch`；单个回调异常只记录并上报 `plugin.error`。
+- 事件/管道回调同样 `try/catch`；单个回调异常只记录并上报 `PluginError`。
 - 同步死循环**防不住**（Node 单线程无法抢占）——这是进程内形态的固有代价，写进文档与风险表。
 
 ---
@@ -78,13 +78,13 @@ ExPlugin/hub/                       ← Hub 插件安装目录
 │       ├── kernel.js               扫描 / 校验 / 加载 / 生命周期 / HostApi 构造
 │       ├── manifest.js             server-plugin.json 解析、校验与目录指纹
 │       ├── event-bus.js            事件订阅与派发（异步异常隔离 + 克隆隔离）
-│       ├── pipeline.js             inbound / outbound 管道（克隆隔离）
+│       ├── pipeline.js             Inbound / Outbound 管道（克隆隔离）
 │       ├── registry.js             能力注册表（provide 冲突拒绝）
 │       ├── trust.js                信任记录（目录指纹，原子写）
 │       └── process-host.js         进程外插件宿主（S6，stdio JSON-RPC）
 ├── ServerExPlugin/                 ← 插件目录（仓库根同名，打包进 hub 安装目录）
 │   ├── _sdk/server-plugin.mjs     进程外插件 SDK（下划线开头 = 内部目录，不扫描）
-│   ├── FileTransferServerTool/     ← 服务端文件传输工具插件（S5 迁入，后改名；提供 file.transfer）
+│   ├── FileTransferServerTool/     ← 服务端文件传输工具插件（S5 迁入，后改名；提供 FileTransfer）
 │   │   ├── server-plugin.json
 │   │   ├── main.mjs
 │   │   └── file-service.mjs
@@ -115,13 +115,13 @@ ExPlugin/hub/                       ← Hub 插件安装目录
 
   "requires": { "serverApi": 1 },
 
-  "permissions": ["net.listen", "storage.read", "storage.write", "chat.send"],
+  "permissions": ["NetListen", "StorageRead", "StorageWrite", "chat.send"],
 
-  "subscriptions": ["user.joined", "user.left", "chat.message.stored"],
+  "subscriptions": ["UserJoined", "UserLeft", "ChatMessageStored"],
 
   "contributes": {
-    "capabilities": ["file.transfer"],
-    "pipelines": [{ "stage": "inbound", "priority": 100 }]
+    "capabilities": ["FileTransfer"],
+    "pipelines": [{ "stage": "Inbound", "priority": 100 }]
   }
 }
 ```
@@ -141,7 +141,7 @@ ExPlugin/hub/                       ← Hub 插件安装目录
 | `permissions` | 否 | 见 §10；未知权限名忽略并记警告 |
 | `subscriptions` | 否 | 事件主题数组，未知名忽略 |
 | `contributes.capabilities` | 否 | 能力名数组 |
-| `contributes.pipelines` | 否 | `{stage, priority}`，stage ∈ `inbound` / `outbound` |
+| `contributes.pipelines` | 否 | `{stage, priority}`，stage ∈ `Inbound` / `Outbound` |
 
 ---
 
@@ -190,25 +190,25 @@ Discovered → Validated → Armed → Starting ──activate()──▶ Active
 
 | topic | 时机 | payload |
 |---|---|---|
-| `server.ready` | Hub 监听就绪 | `{port, serverId, name}` |
-| `server.stopping` | 收到关闭信号 | `{reason}` |
-| `conn.opened` | TCP 接入（未鉴权） | `{ip}` |
-| `conn.closed` | 连接断开 | `{userId?}` |
-| `user.joined` | 鉴权成功进入 | `{userId, name}` |
-| `user.left` | 用户离线 | `{userId}` |
-| `presence.changed` | 在线名单变化 | `{users:[{id,name,online}]}` |
-| `chat.message.inbound` | 收到 chat.send（校验前） | `{id, from, to, body}` |
-| `chat.message.stored` | **落库后** | 消息记录（含 `seq`） |
-| `chat.message.broadcast` | 广播前 | 同上（可被 outbound 管道改写） |
-| `file.uploaded` | 文件入库 | `{id, name, size, sha256}` |
-| `file.deleted` | 文件删除 | `{id}` |
-| `plugin.error` | 任意插件故障 | `{pluginId, message}` |
+| `ServerReady` | Hub 监听就绪 | `{port, serverId, name}` |
+| `ServerStopping` | 收到关闭信号 | `{reason}` |
+| `ConnOpened` | TCP 接入（未鉴权） | `{ip}` |
+| `ConnClosed` | 连接断开 | `{userId?}` |
+| `UserJoined` | 鉴权成功进入 | `{userId, name}` |
+| `UserLeft` | 用户离线 | `{userId}` |
+| `PresenceChanged` | 在线名单变化 | `{users:[{id,name,online}]}` |
+| `ChatMessageInbound` | 收到 chat.send（校验前） | `{id, from, to, body}` |
+| `ChatMessageStored` | **落库后** | 消息记录（含 `seq`） |
+| `ChatMessageBroadcast` | 广播前 | 同上（可被 Outbound 管道改写） |
+| `FileUploaded` | 文件入库 | `{id, name, size, sha256}` |
+| `FileDeleted` | 文件删除 | `{id}` |
+| `PluginError` | 任意插件故障 | `{pluginId, message}` |
 
 **派发规则**：异步投递（`setImmediate` 入队），单回调异常不打断其它订阅者；
 未订阅的主题不派发；插件 `Stopped` 后自动退订。
 
-**S3 实现状态（2026-12-16）**：已由 Hub 发布的事件——`server.ready`、`server.stopping`、`user.joined`、`user.left`、`presence.changed`、`chat.message.stored`、`chat.message.broadcast`。
-暂未发布：`conn.opened` / `conn.closed`、`chat.message.inbound`（落库前）、`file.uploaded` / `file.deleted`（文件服务尚未迁成插件）、`plugin.error`。
+**S3 实现状态（2026-12-16）**：已由 Hub 发布的事件——`ServerReady`、`ServerStopping`、`UserJoined`、`UserLeft`、`PresenceChanged`、`ChatMessageStored`、`ChatMessageBroadcast`。
+暂未发布：`ConnOpened` / `ConnClosed`、`ChatMessageInbound`（落库前）、`FileUploaded` / `FileDeleted`（文件服务尚未迁成插件）、`PluginError`。
 
 ---
 
@@ -219,10 +219,10 @@ Discovered → Validated → Armed → Starting ──activate()──▶ Active
 ```
 收到 chat.send
   → 校验（空消息 / 超长 / 目标存在）
-  → 【inbound 管道】 ← 插件：敏感词 / 命令解析 / 机器人触发
+  → 【Inbound 管道】 ← 插件：敏感词 / 命令解析 / 机器人触发
   → 落库（store.appendMessage）
-  → emit chat.message.stored
-  → 【outbound 管道】 ← 插件：打标签 / 改写（可选）
+  → emit ChatMessageStored
+  → 【Outbound 管道】 ← 插件：打标签 / 改写（可选）
   → 扇出（#deliverToChannel）
 ```
 
@@ -238,14 +238,14 @@ Discovered → Validated → Armed → Starting ──activate()──▶ Active
 
 | 权限 | 含义 |
 |---|---|
-| `net.listen` | 在 Hub 进程内开监听端口（文件插件需要） |
-| `net.connect` | 主动外连 |
-| `storage.read` | 读 Store（频道、用户、消息） |
-| `storage.write` | 写 Store（含自行建表） |
-| `chat.send` | 以插件/系统身份发消息 |
-| `admin.kick` / `admin.ban` | 管理操作 |
-| `config.read` / `config.write` | 读写 Hub 配置 |
-| `file.read` / `file.write` | 读写文件存储目录 |
+| `NetListen` | 在 Hub 进程内开监听端口（文件插件需要） |
+| `NetConnect` | 主动外连 |
+| `StorageRead` | 读 Store（频道、用户、消息） |
+| `StorageWrite` | 写 Store（含自行建表） |
+| `ChatSend` | 以插件/系统身份发消息 |
+| `AdminKick` / `AdminBan` | 管理操作 |
+| `ConfigRead` / `ConfigWrite` | 读写 Hub 配置 |
+| `FileRead` / `FileWrite` | 读写文件存储目录 |
 
 - 权限在清单里**声明**；内核在调用 HostApi 时**检查**并记录越权尝试（`kernel.auditLog()` + `audit` 事件）。
 - 进程内无法阻止插件直接 `require('node:fs')`——权限是**审计与事故排查**，不是安全边界。
@@ -266,10 +266,10 @@ host.log.info/warn/error/debug
 host.info()                 // { serverId, port, name, onlineCount, dataDir }
 
 // ✅ 生命周期（进程内）：插件导出 activate(host) / deactivate()
-//    进程外：内核发 hello → activate 请求 → deactivate 请求（见 §17）
+//    进程外：内核发 Hello → Activate 请求 → Deactivate 请求（见 §17）
 
 // ✅ 事件（需在清单 subscriptions 声明）
-host.on(topic, fn)          // fn 可以 async；reject 被捕获并上报 plugin.error
+host.on(topic, fn)          // fn 可以 async；reject 被捕获并上报 PluginError
 host.off(topic)
 
 // ✅ 管道（需在清单 contributes.pipelines 声明）
@@ -279,7 +279,7 @@ host.onPipeline(stage, fn)  // fn(message) → { action, message? }；message �
 host.provide(name, impl)    // 需在清单 contributes.capabilities 声明；同一能力只允许一个提供者
 host.capabilities()         // [{ name, providers }]
 
-// ✅ 发送（需要 chat.send 权限）
+// ✅ 发送（需要 ChatSend 权限）
 host.send(channelId, text)  // 以 system 身份发消息并广播
 
 // ✅ 受限 Store 访问（不是原始 SQL，不暴露 DatabaseSync）
@@ -290,18 +290,18 @@ host.store.listMemberDetails(channelId)
 host.store.listChannels()
 host.store.listUserChannels(userId)
 host.store.getFile(fileId)
-host.store.addFile(record)  // 需要 storage.write 权限
+host.store.addFile(record)  // 需要 StorageWrite 权限
 
 // ✅ 插件私有配置（ServerExPlugin/.config/<id>.json，原子写）
-host.config.get(key) / set(key, value)   // 需要 config.read / config.write
+host.config.get(key) / set(key, value)   // 需要 ConfigRead / ConfigWrite
 
 // 🧭 规划（未实现，留待后续版本）
-host.onReady(fn) / host.onShutdown(fn)    // 现在可用事件 server.ready / server.stopping
+host.onReady(fn) / host.onShutdown(fn)    // 现在可用事件 ServerReady / ServerStopping
 host.sendTo(userId, env)                  // Hub 尚无公开的定向发送接口
 host.broadcast(env)
 host.store.appendMessage(record)
 host.store.ensureTable(...)
-host.http.route(method, path, handler)    // 插件自己 net.listen（如 files）
+host.http.route(method, path, handler)    // 插件自己 NetListen（如 files）
 host.http.port
 ```
 
@@ -323,7 +323,7 @@ host.http.port
 | 运行形态 | 进程外为主 + 内置 | **进程内为主** + 进程外（S6 已实现） |
 | 宿主入口 | `Kernel` 类（C++） | `createKernel(hub, options)` |
 | 事件 | 13 个主题 | 13 个主题（§8） |
-| 管道 | outbound 为主 | inbound + outbound |
+| 管道 | Outbound 为主 | Inbound + Outbound |
 | 权限 | 用户授权（fail-closed） | 管理员信任（声明 + 审计） |
 | 信任记录 | `plugins/trusted/<id>` | `ServerExPlugin/.trusted/<id>` |
 
@@ -335,14 +335,14 @@ host.http.port
 
 | files 现在需要 | 对应 XPR-Server 能力 |
 |---|---|
-| `FileService` HTTP 服务（独立端口） | `host.http.route()` 或自行 `net.listen` |
+| `FileService` HTTP 服务（独立端口） | `host.http.route()` 或自行 `NetListen` |
 | token 签发/撤销（依赖 Hub 登录态） | `host.auth.issueToken(userId)` / `revokeToken`（需 S3 提供） |
 | auth.ok 下发 `file_port`/`file_token` | Hub 向插件查询 `host.info().filePort` 或插件注册「认证附加字段」 |
 | 文件元数据入库 | `host.store` 文件相关方法 |
-| 断开连接时撤销 token | 订阅 `user.left` / `conn.closed` |
+| 断开连接时撤销 token | 订阅 `UserLeft` / `ConnClosed` |
 
-**S5 已完成（2026-12-16），随后插件改名为 `FileTransferServerTool`（能力名仍 `file.transfer`）**：`server/files.js` 已移为 `ServerExPlugin/FileTransferServerTool/file-service.mjs`，
-入口 `main.mjs` 在 `activate(host)` 登记 `file.transfer` 能力实现（`provide`），Hub 在
+**S5 已完成（2026-12-16），随后插件改名为 `FileTransferServerTool`（能力名仍 `FileTransfer`）**：`server/files.js` 已移为 `ServerExPlugin/FileTransferServerTool/file-service.mjs`，
+入口 `main.mjs` 在 `activate(host)` 登记 `FileTransfer` 能力实现（`provide`），Hub 在
 `hub.start()` 后调 `provider.start(httpPort, { maxSize })` 启动 HTTP；`auth.ok` 的
 `file_port`/`file_token`/`max_file_size` 字段名不变，客户端零改动。
 注意：默认 `trustPolicy = 'enforce'`，首次启动需要在控制台执行 `trust files` 才启用文件服务。
@@ -356,10 +356,10 @@ host.http.port
 | **S0** ✅ | 清单解析 + 扫描 + 校验 + 拒绝记录（不加载） | 空目录/坏 JSON/缺字段/路径穿越 全部拒绝且不影响 Hub。**已完成 2026-12-16**：`server/kernel/{manifest,kernel,index}.js`，`kernel.test.js` 16 项 |
 | **S1** ✅ | 进程内加载器：`activate`/`deactivate`、超时、状态机、错误隔离、日志 | 一个抛异常的插件不影响其它插件；Hub 不崩。**已完成 2026-12-16**：`activate/deactivate/activateAll/stopAll` + 最小 host + 状态事件，`kernel-lifecycle.test.js` 11 项 |
 | **S2** ✅ | HostApi 核心：`log`、`send`、受限 `store` 查询、`config` + 权限强制 | 插件能发系统消息、读频道列表。**已完成 2026-12-16**：`host.info/send/store.*/config.get|set`；缺权限抛 `PermissionError`（`code=PERMISSION_DENIED`）；`kernel-host-api.test.js` 10 项。**`sendTo` 未做**——Hub 尚无公开的定向发送接口，留待 S3 |
-| **S3** ✅ | EventBus + 管道（inbound/outbound，预算、drop/replace） | 一个"!ping → pong"服务端机器人插件跑通。**已完成 2026-12-16**：`event-bus.js` / `pipeline.js`；`host.on/off/onPipeline`（未声明即抛错）；`hub.js` 的 `#onChatSend` 接入 inbound/outbound 管道并改 async + 串行队列；已发布事件见下 |
+| **S3** ✅ | EventBus + 管道（Inbound/Outbound，预算、drop/replace） | 一个"!ping → pong"服务端机器人插件跑通。**已完成 2026-12-16**：`event-bus.js` / `pipeline.js`；`host.on/off/onPipeline`（未声明即抛错）；`hub.js` 的 `#onChatSend` 接入 Inbound/Outbound 管道并改 async + 串行队列；已发布事件见下 |
 | **S4** ✅ | 能力注册表 + 权限审计 + 清单哈希信任 + 依赖检查 | 未授权调用被打日志；清单变更要求重新确认。**已完成 2026-12-16**：`registry.js`、`trust.js`；`trustPolicy`（`enforce` 默认 / `warn` / `off`）；`requires.plugins` 拓扑排序与环检测；审计 `auditLog()` + `audit` 事件；控制台 `plugins/trust/untrust`；`kernel-s4.test.js` 11 项 |
-| **S5** ✅ | 把 `files.js` 迁成 `files` 插件；`auth.ok` 字段保持兼容 | 断点续传、token 撤销、多客户端并发仍通过现有测试。**已完成 2026-12-16**：`server/files.js` → `ServerExPlugin/FileTransferServerTool/`（清单 + `main.mjs` + `file-service.mjs`）；HostApi 增 `host.provide(name, impl)`、`host.info().dataDir`、`host.store.addFile`（`storage.write`）；Hub 改为 `kernel.capability('file.transfer')` 取提供者；`package.ps1` 补打包 `kernel/` 与 `ServerExPlugin/`；`kernel-files-plugin.test.js` 3 项 |
-| **S6** ✅ | 进程外插件形态（stdio JSON-RPC，对齐客户端 XPR 协议） | 一个独立 node 进程插件能收发事件。**已完成 2026-12-16**：`process-host.js`（spawn + NDJSON JSON-RPC + 超时/崩溃回收）；清单支持 `runtime.type: process` 与 `args`；内核按清单自动订阅事件并转发、管道走 RPC、`host.call` 白名单；SDK `ServerExPlugin/_sdk/server-plugin.mjs`；示例 `examples/ServerExPlugin/pingpong/`；`kernel-process.test.js` 7 项 |
+| **S5** ✅ | 把 `files.js` 迁成 `files` 插件；`auth.ok` 字段保持兼容 | 断点续传、token 撤销、多客户端并发仍通过现有测试。**已完成 2026-12-16**：`server/files.js` → `ServerExPlugin/FileTransferServerTool/`（清单 + `main.mjs` + `file-service.mjs`）；HostApi 增 `host.provide(name, impl)`、`host.info().dataDir`、`host.store.addFile`（`StorageWrite`）；Hub 改为 `kernel.capability('FileTransfer')` 取提供者；`package.ps1` 补打包 `kernel/` 与 `ServerExPlugin/`；`kernel-files-plugin.test.js` 3 项 |
+| **S6** ✅ | 进程外插件形态（stdio JSON-RPC，对齐客户端 XPR 协议） | 一个独立 node 进程插件能收发事件。**已完成 2026-12-16**：`process-host.js`（spawn + NDJSON JSON-RPC + 超时/崩溃回收）；清单支持 `runtime.type: process` 与 `args`；内核按清单自动订阅事件并转发、管道走 RPC、`HostCall` 白名单；SDK `ServerExPlugin/_sdk/server-plugin.mjs`；示例 `examples/ServerExPlugin/PingPong/`；`kernel-process.test.js` 7 项 |
 
 ---
 
@@ -398,16 +398,16 @@ host.http.port
 | 内核 → 插件 | `activate` | 生命周期入口；插件抛错/超时 → Failed |
 | 内核 → 插件 | `deactivate` | 优雅停用；随后内核关 stdin，超时 kill |
 | 内核 → 插件 | `pipeline` | `{stage, message}` → `{action, message?}` |
-| 插件 → 内核 | `host.call` | `{method, args}`，白名单方法：`log.*` / `info` / `send` / `capabilities` / `store.*` / `config.*`；回 `result` 或 `error` |
+| 插件 → 内核 | `HostCall` | `{method, args}`，白名单方法：`log.*` / `info` / `send` / `capabilities` / `store.*` / `config.*`；回 `result` 或 `error` |
 | 内核 → 插件（通知） | `event` | `{topic, payload}`；按清单 `subscriptions` 自动订阅转发（无需插件再调 `host.on`） |
 
 约束与边界：
 
-- 进程插件**不能**注册能力实现对象（`provide` 不在 `host.call` 白名单里）；`contributes.capabilities` 只做声明。
-- 管道走 RPC 往返；Hub 的 inbound/outbound 预算默认 50ms，进程往返超时按 `pass` 放行（这是预算设计的一部分，不是故障）。
+- 进程插件**不能**注册能力实现对象（`provide` 不在 `HostCall` 白名单里）；`contributes.capabilities` 只做声明。
+- 管道走 RPC 往返；Hub 的 Inbound/Outbound 预算默认 50ms，进程往返超时按 `pass` 放行（这是预算设计的一部分，不是故障）。
 - 插件进程崩溃 / 退出 → 状态 `Failed`，事件订阅、管道、能力全部撤销。
 - SDK：`ServerExPlugin/_sdk/server-plugin.mjs` 的 `definePlugin({ activate, deactivate })`，`host` 是 RPC 代理（`host.on` / `host.onPipeline` 在本地登记，转发由内核按清单执行）。
-- 示例：`examples/ServerExPlugin/pingpong/`；复制到 `ServerExPlugin/pingpong/` 后重启 Hub，执行 `trust pingpong` 启用。
+- 示例：`examples/ServerExPlugin/PingPong/`；复制到 `ServerExPlugin/PingPong/` 后重启 Hub，执行 `trust PingPong` 启用。
 
 ---
 
@@ -415,17 +415,17 @@ host.http.port
 
 | 评审问题 | 修复 |
 |---|---|
-| 异步事件订阅者 reject → unhandledRejection 崩进程 | `event-bus.js`：`flushNow` 检查 handler 返回值 Promise，`ret.then(undefined, onError)`；kernel `#reportPluginError` 写日志 + `pluginError` 事件 + 发布 `plugin.error` |
+| 异步事件订阅者 reject → unhandledRejection 崩进程 | `event-bus.js`：`flushNow` 检查 handler 返回值 Promise，`ret.then(undefined, onError)`；kernel `#reportPluginError` 写日志 + `pluginError` 事件 + 发布 `PluginError` |
 | 超时/失败后迟到 `provide`/`on`/`onPipeline` 留下副作用 | kernel 给每个 `host` 绑定 generation 守卫；`provide/on/off/onPipeline/send/store.*/config.*` 检查 generation + 状态（`CONTEXT_STALE`） |
 | 生命周期并发重入 | `#withLock(entry, fn)` 串行队列；`activate`/`deactivate` 走锁 |
 | 依赖级联缺失 / stopAll 非拓扑逆序 | `deactivate` 先 `#cascadeDeactivate` 停用依赖者（含传递）；`#topoOrder()` 拓扑排序，`stopAll` 逆序 |
-| 管道/事件共享引用被绕过校验 | pipeline 每个插件拿到 `structuredClone` 的独立副本，仅显式 `replace` 生效；event-bus publish + 每订阅者克隆；Hub 发布用 `#projectMessage` 白名单投影；outbound replace 增加类型/长度校验 |
-| `server.stopping` 永远收不到 | `main()` shutdown 顺序改为：publish `server.stopping` → 等 setImmediate 派发 → `kernel.stopAll()` |
+| 管道/事件共享引用被绕过校验 | pipeline 每个插件拿到 `structuredClone` 的独立副本，仅显式 `replace` 生效；event-bus publish + 每订阅者克隆；Hub 发布用 `#projectMessage` 白名单投影；Outbound replace 增加类型/长度校验 |
+| `ServerStopping` 永远收不到 | `main()` shutdown 顺序改为：publish `ServerStopping` → 等 setImmediate 派发 → `kernel.stopAll()` |
 | 进程宿主边界：stdout 无上限 / env+cwd 继承 | `process-host.js`：`MAX_LINE_BYTES = 1 MiB` 超限终止；`cwd = 插件目录`；env 白名单 + `TYCHAT_PLUGIN_ID`/`TYCHAT_PLUGIN_DIR`；`hello` 必须返回匹配 `apiVersion` 否则失败；进程插件不注册 capabilities |
 | files 首次启用无指引 | README 增「服务端插件首次启用」：`trust files` 后重启；`main()` 启动输出会列出未信任插件与提示 |
 | 文档与实现漂移 | 文档 §4/§6/§11/§12 更新（删除不存在的 `host-api.js`，未实现 HostApi 标 🧭 规划，入口扩展名修正） |
 | 信任只哈希清单文本 | 指纹改为目录内容：清单 + 全部非 `.` 开头文件（相对路径 + 内容） |
-| 事件队列静默丢 / plugin.error 未发布 | 队列满记 warn（首次及每 100 次）；`plugin.error` 事件由 `#reportPluginError` 发布；process 崩溃也上报 |
+| 事件队列静默丢 / PluginError 未发布 | 队列满记 warn（首次及每 100 次）；`PluginError` 事件由 `#reportPluginError` 发布；process 崩溃也上报 |
 | 能力冲突无规则 / 进程外能力占 providers | `registry.provide` 冲突抛错（后来者激活失败）；进程插件不 register capabilities |
 | 配置/信任写入非原子 | `renameSync` 原子替换（`.tmp` 临时文件） |
 | 重复 activate 重复执行模块顶层副作用 | 模块缓存在 `entry.module`（同一扫描周期内复用），停用不再清空 |

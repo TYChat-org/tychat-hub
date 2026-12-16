@@ -36,7 +36,7 @@ async function setupFilesPlugin(trustPolicy = 'off') {
   const activated = await kernel.activate('FileTransferServerTool');
   await hub.start();
 
-  const provider = kernel.capability('file.transfer');
+  const provider = kernel.capability('FileTransfer');
   if (provider) await provider.start(0, { maxSize: 2 * 1024 * 1024 });
 
   return { dataDir, store, hub, kernel, provider, count, activated };
@@ -54,7 +54,7 @@ test('FileTransferServerTool 经内核激活并注册 file.transfer 能力', asy
     assert.ok(ctx.count >= 1);
     assert.equal(ctx.activated, true);
     assert.equal(ctx.kernel.stateOf('FileTransferServerTool'), 'Active');
-    assert.deepEqual(ctx.kernel.registry.providers('file.transfer'), ['FileTransferServerTool']);
+    assert.deepEqual(ctx.kernel.registry.providers('FileTransfer'), ['FileTransferServerTool']);
     assert.ok(ctx.provider);
     assert.ok(ctx.provider.port > 0);
     assert.equal(ctx.provider.maxSize, 2 * 1024 * 1024);
@@ -125,7 +125,7 @@ test('默认 trustPolicy=enforce：未信任的 files 不激活，Hub 文件服�
   assert.equal(await kernel.activate('FileTransferServerTool'), false);
   assert.equal(kernel.stateOf('FileTransferServerTool'), 'Armed');
   assert.match(kernel.find('FileTransferServerTool').error, /未被信任/);
-  assert.equal(kernel.capability('file.transfer'), null);
+  assert.equal(kernel.capability('FileTransfer'), null);
 
   await hub.start();
   const c = new TestClient(hub.port);

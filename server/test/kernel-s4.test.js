@@ -231,9 +231,9 @@ test('越权调用写入审计记录并发出 audit 事件', async () => {
   const log = kernel.auditLog();
   assert.equal(log.length, 2);
   assert.equal(log[0].pluginId, 'denied');
-  assert.equal(log[0].permission, 'chat.send');
+  assert.equal(log[0].permission, 'ChatSend');
   assert.equal(log[0].action, 'host.send');
-  assert.equal(log[1].permission, 'storage.read');
+  assert.equal(log[1].permission, 'StorageRead');
   assert.equal(events.length, 2);
 });
 

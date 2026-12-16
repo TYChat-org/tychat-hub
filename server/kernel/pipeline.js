@@ -33,7 +33,7 @@ export class ServerPipeline {
 
   /**
    * @param {string} pluginId
-   * @param {'inbound'|'outbound'} stage
+   * @param {'Inbound'|'Outbound'} stage
    * @param {number} priority 小的先执行
    * @param {(message:any)=>PipelineResult|Promise<PipelineResult>} fn
    */
@@ -58,7 +58,7 @@ export class ServerPipeline {
 
   /**
    * 执行管道。
-   * @param {'inbound'|'outbound'} stage
+   * @param {'Inbound'|'Outbound'} stage
    * @param {any} message
    * @param {number} [budgetMs=50] 总预算
    * @returns {Promise<{action:'pass'|'drop'|'replace', message:any, decidedBy:string|null, timedOut:boolean}>}

@@ -92,7 +92,7 @@ test('EventBus：队列超限丢最旧并计数', () => {
 
 test('Pipeline：没有参与者时直接 pass', async () => {
   const pipeline = new ServerPipeline();
-  const r = await pipeline.run('inbound', { body: { text: 'hi' } });
+  const r = await pipeline.run('Inbound', { body: { text: 'hi' } });
   assert.equal(r.action, 'pass');
   assert.deepEqual(r.message, { body: { text: 'hi' } });
 });
@@ -101,16 +101,16 @@ test('Pipeline：按 priority 升序执行，pass 链继续', async () => {
   const pipeline = new ServerPipeline();
   const order = [];
 
-  pipeline.register('b', 'inbound', 20, () => {
+  pipeline.register('b', 'Inbound', 20, () => {
     order.push('b');
     return { action: 'pass' };
   });
-  pipeline.register('a', 'inbound', 10, () => {
+  pipeline.register('a', 'Inbound', 10, () => {
     order.push('a');
     return { action: 'pass' };
   });
 
-  const r = await pipeline.run('inbound', {});
+  const r = await pipeline.run('Inbound', {});
   assert.deepEqual(order, ['a', 'b']);
   assert.equal(r.action, 'pass');
 });
@@ -119,13 +119,13 @@ test('Pipeline：drop 立即终止，后续插件不再被调用', async () => {
   const pipeline = new ServerPipeline();
   let afterCalled = false;
 
-  pipeline.register('blocker', 'inbound', 10, () => ({ action: 'drop' }));
-  pipeline.register('after', 'inbound', 20, () => {
+  pipeline.register('blocker', 'Inbound', 10, () => ({ action: 'drop' }));
+  pipeline.register('after', 'Inbound', 20, () => {
     afterCalled = true;
     return { action: 'pass' };
   });
 
-  const r = await pipeline.run('inbound', {});
+  const r = await pipeline.run('Inbound', {});
   assert.equal(r.action, 'drop');
   assert.equal(r.decidedBy, 'blocker');
   assert.equal(afterCalled, false);
@@ -135,16 +135,16 @@ test('Pipeline：replace 替换后继续传给下一个插件', async () => {
   const pipeline = new ServerPipeline();
   let seenBySecond = null;
 
-  pipeline.register('decorator', 'inbound', 10, (m) => ({
+  pipeline.register('decorator', 'Inbound', 10, (m) => ({
     action: 'replace',
     message: { body: { text: `${m.body.text}!` } },
   }));
-  pipeline.register('observer', 'inbound', 20, (m) => {
+  pipeline.register('observer', 'Inbound', 20, (m) => {
     seenBySecond = m;
     return { action: 'pass' };
   });
 
-  const r = await pipeline.run('inbound', { body: { text: 'hi' } });
+  const r = await pipeline.run('Inbound', { body: { text: 'hi' } });
   assert.equal(r.action, 'replace');
   assert.equal(r.message.body.text, 'hi!');
   assert.equal(seenBySecond.body.text, 'hi!');
@@ -154,14 +154,14 @@ test('Pipeline：超时按 pass 放行，不再询问后面的插件', async () 
   const pipeline = new ServerPipeline();
   let afterCalled = false;
 
-  pipeline.register('slow', 'inbound', 10, () => new Promise(() => {}));
-  pipeline.register('after', 'inbound', 20, () => {
+  pipeline.register('slow', 'Inbound', 10, () => new Promise(() => {}));
+  pipeline.register('after', 'Inbound', 20, () => {
     afterCalled = true;
     return { action: 'drop' };
   });
 
   const started = Date.now();
-  const r = await pipeline.run('inbound', { body: { text: 'x' } }, 30);
+  const r = await pipeline.run('Inbound', { body: { text: 'x' } }, 30);
   const elapsed = Date.now() - started;
 
   assert.equal(r.action, 'pass');
@@ -174,15 +174,15 @@ test('Pipeline：某插件抛异常只记日志，继续下一个', async () => 
   const logs = [];
   const pipeline = new ServerPipeline({ logger: { warn: (m) => logs.push(m) } });
 
-  pipeline.register('bad', 'inbound', 10, () => {
+  pipeline.register('bad', 'Inbound', 10, () => {
     throw new Error('broken');
   });
-  pipeline.register('good', 'inbound', 20, () => ({
+  pipeline.register('good', 'Inbound', 20, () => ({
     action: 'replace',
     message: { ok: true },
   }));
 
-  const r = await pipeline.run('inbound', {});
+  const r = await pipeline.run('Inbound', {});
   assert.equal(r.action, 'replace');
   assert.equal(r.message.ok, true);
   assert.equal(logs.length, 1);
@@ -190,10 +190,10 @@ test('Pipeline：某插件抛异常只记日志，继续下一个', async () => 
 
 test('Pipeline：unregisterPlugin 之后不再参与', async () => {
   const pipeline = new ServerPipeline();
-  pipeline.register('a', 'inbound', 10, () => ({ action: 'drop' }));
+  pipeline.register('a', 'Inbound', 10, () => ({ action: 'drop' }));
   pipeline.unregisterPlugin('a');
 
-  const r = await pipeline.run('inbound', {});
+  const r = await pipeline.run('Inbound', {});
   assert.equal(r.action, 'pass');
 });
 
@@ -229,7 +229,7 @@ test('host.on 未在 subscriptions 声明的主题抛错', async () => {
     `
     export function activate(host) {
       try {
-        host.on('chat.message.stored', () => {});
+        host.on('ChatMessageStored', () => {});
         globalThis.__xprsUndeclared = 'no-error';
       } catch (e) {
         globalThis.__xprsUndeclared = e.message;
@@ -261,7 +261,7 @@ test('host.onPipeline 未在 contributes.pipelines 声明的阶段抛错', async
     `
     export function activate(host) {
       try {
-        host.onPipeline('inbound', () => ({ action: 'pass' }));
+        host.onPipeline('Inbound', () => ({ action: 'pass' }));
         globalThis.__xprsNoPipe = 'no-error';
       } catch (e) {
         globalThis.__xprsNoPipe = e.message;
@@ -289,13 +289,13 @@ test('deactivate 会撤销事件订阅与管道', async () => {
       name: 'x',
       version: '1.0.0',
       runtime: { type: 'in-process', entry: 'main.mjs' },
-      subscriptions: ['chat.message.stored'],
-      contributes: { pipelines: [{ stage: 'inbound', priority: 10 }] },
+      subscriptions: ['ChatMessageStored'],
+      contributes: { pipelines: [{ stage: 'Inbound', priority: 10 }] },
     },
     `
     export function activate(host) {
-      host.on('chat.message.stored', () => { globalThis.__xprsRevokeEvent = true; });
-      host.onPipeline('inbound', () => ({ action: 'drop' }));
+      host.on('ChatMessageStored', () => { globalThis.__xprsRevokeEvent = true; });
+      host.onPipeline('Inbound', () => ({ action: 'drop' }));
     }
     export function deactivate() {}
   `,
@@ -305,15 +305,15 @@ test('deactivate 会撤销事件订阅与管道', async () => {
   await kernel.scan();
   await kernel.activate('revoke');
 
-  assert.equal(kernel.bus.subscriberCount('chat.message.stored'), 1);
-  assert.equal(kernel.pipeline.participants('inbound').length, 1);
+  assert.equal(kernel.bus.subscriberCount('ChatMessageStored'), 1);
+  assert.equal(kernel.pipeline.participants('Inbound').length, 1);
 
   await kernel.deactivate('revoke');
 
-  assert.equal(kernel.bus.subscriberCount('chat.message.stored'), 0);
-  assert.equal(kernel.pipeline.participants('inbound').length, 0);
+  assert.equal(kernel.bus.subscriberCount('ChatMessageStored'), 0);
+  assert.equal(kernel.pipeline.participants('Inbound').length, 0);
 
-  kernel.publish('chat.message.stored', {});
+  kernel.publish('ChatMessageStored', {});
   await tick();
   assert.equal(globalThis.__xprsRevokeEvent, undefined);
 

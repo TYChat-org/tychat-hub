@@ -7,8 +7,8 @@
  *
  *   definePlugin({
  *     async activate(host) {
- *       host.on('chat.message.stored', (msg) => { ... });
- *       host.onPipeline('inbound', (msg) => ({ action: 'pass' }));
+ *       host.on('ChatMessageStored', (msg) => { ... });
+ *       host.onPipeline('Inbound', (msg) => ({ action: 'pass' }));
  *     },
  *     async deactivate() {},
  *   });
@@ -55,7 +55,7 @@ export function definePlugin(impl = {}) {
         reject(new Error(`host.${method} 超时（${timeoutMs}ms）`));
       }, timeoutMs);
       pending.set(id, { resolve, reject, timer });
-      write({ jsonrpc: '2.0', id, method: 'host.call', params: { method, args } });
+      write({ jsonrpc: '2.0', id, method: 'HostCall', params: { method, args } });
     });
 
   const host = {
@@ -82,7 +82,7 @@ export function definePlugin(impl = {}) {
 
     /**
      * 注册管道处理函数。阶段必须在清单 contributes.pipelines 中声明。
-     * @param {'inbound'|'outbound'} stage
+     * @param {'Inbound'|'Outbound'} stage
      * @param {(message:any)=>({action:string, message?:any}|void)} fn
      */
     onPipeline(stage, fn) {
@@ -92,31 +92,31 @@ export function definePlugin(impl = {}) {
       pipelineHandlers.set(stage, fn);
     },
 
-    info: () => callHost('info', []),
-    send: (channelId, text) => callHost('send', [channelId, text]),
-    capabilities: () => callHost('capabilities', []),
+    info: () => callHost('Info', []),
+    send: (channelId, text) => callHost('Send', [channelId, text]),
+    capabilities: () => callHost('Capabilities', []),
 
     log: {
-      debug: (m) => callHost('log.debug', [m]),
-      info: (m) => callHost('log.info', [m]),
-      warn: (m) => callHost('log.warn', [m]),
-      error: (m) => callHost('log.error', [m]),
+      debug: (m) => callHost('LogDebug', [m]),
+      info: (m) => callHost('LogInfo', [m]),
+      warn: (m) => callHost('LogWarn', [m]),
+      error: (m) => callHost('LogError', [m]),
     },
 
     store: {
-      getChannel: (id) => callHost('store.getChannel', [id]),
-      getUser: (id) => callHost('store.getUser', [id]),
-      listChannels: () => callHost('store.listChannels', []),
-      listMembers: (channelId) => callHost('store.listMembers', [channelId]),
-      listMemberDetails: (channelId) => callHost('store.listMemberDetails', [channelId]),
-      listUserChannels: (userId) => callHost('store.listUserChannels', [userId]),
-      getFile: (fileId) => callHost('store.getFile', [fileId]),
-      addFile: (record) => callHost('store.addFile', [record]),
+      getChannel: (id) => callHost('StoreGetChannel', [id]),
+      getUser: (id) => callHost('StoreGetUser', [id]),
+      listChannels: () => callHost('StoreListChannels', []),
+      listMembers: (channelId) => callHost('StoreListMembers', [channelId]),
+      listMemberDetails: (channelId) => callHost('StoreListMemberDetails', [channelId]),
+      listUserChannels: (userId) => callHost('StoreListUserChannels', [userId]),
+      getFile: (fileId) => callHost('StoreGetFile', [fileId]),
+      addFile: (record) => callHost('StoreAddFile', [record]),
     },
 
     config: {
-      get: (key) => callHost('config.get', [key]),
-      set: (key, value) => callHost('config.set', [key, value]),
+      get: (key) => callHost('ConfigGet', [key]),
+      set: (key, value) => callHost('ConfigSet', [key, value]),
     },
   };
 
@@ -124,7 +124,7 @@ export function definePlugin(impl = {}) {
 
   async function handleRequest(msg) {
     switch (msg.method) {
-      case 'hello': {
+      case 'Hello': {
         const p = msg.params ?? {};
         apiVersion = Number(p.apiVersion) || 0;
         subscriptions = Array.isArray(p.subscriptions) ? p.subscriptions : [];
@@ -132,17 +132,17 @@ export function definePlugin(impl = {}) {
         return { apiVersion };
       }
 
-      case 'activate': {
+      case 'Activate': {
         await impl.activate?.(host);
         return { ok: true };
       }
 
-      case 'deactivate': {
+      case 'Deactivate': {
         await impl.deactivate?.();
         return { ok: true };
       }
 
-      case 'pipeline': {
+      case 'Pipeline': {
         const { stage, message } = msg.params ?? {};
         const fn = pipelineHandlers.get(stage);
         if (!fn) return { action: 'pass' };
@@ -191,7 +191,7 @@ export function definePlugin(impl = {}) {
     }
 
     // 内核发来的通知（event）
-    if (msg.method === 'event') {
+    if (msg.method === 'Event') {
       const p = msg.params ?? {};
       const fn = eventHandlers.get(p.topic);
       if (!fn) return;

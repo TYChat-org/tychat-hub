@@ -18,22 +18,22 @@ export const MAX_MANIFEST_BYTES = 64 * 1024;
 /** v1 允许的权限名（未知权限只警告，不拒绝） */
 export const KNOWN_PERMISSIONS = Object.freeze(
   new Set([
-    'net.listen',
-    'net.connect',
-    'storage.read',
-    'storage.write',
-    'chat.send',
-    'admin.kick',
-    'admin.ban',
-    'config.read',
-    'config.write',
-    'file.read',
-    'file.write',
+    'NetListen',
+    'NetConnect',
+    'StorageRead',
+    'StorageWrite',
+    'ChatSend',
+    'AdminKick',
+    'AdminBan',
+    'ConfigRead',
+    'ConfigWrite',
+    'FileRead',
+    'FileWrite',
   ]),
 );
 
 /** 管道阶段 */
-export const PIPELINE_STAGES = Object.freeze(new Set(['inbound', 'outbound']));
+export const PIPELINE_STAGES = Object.freeze(new Set(['Inbound', 'Outbound']));
 
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const DEFAULT_ACTIVATE_TIMEOUT_MS = 5000;

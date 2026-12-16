@@ -69,7 +69,7 @@ test('异步事件订阅者 reject 被捕获并上报 plugin.error（无 unhandl
     const errs = [];
     kernel.on('pluginError', (e) => errs.push(e));
     const got = [];
-    kernel.bus.on('probe', 'plugin.error', (p) => got.push(p));
+    kernel.bus.on('probe', 'PluginError', (p) => got.push(p));
 
     kernel.publish('topic.async', { n: 1 });
     await sleep(60);
@@ -97,7 +97,7 @@ test('activate 超时后迟到的 provide/on/onPipeline 被拒绝且无副作用
       subscriptions: ['topic.y'],
       contributes: {
         capabilities: ['late.cap'],
-        pipelines: [{ stage: 'inbound', priority: 10 }],
+        pipelines: [{ stage: 'Inbound', priority: 10 }],
       },
     }),
     `
@@ -107,7 +107,7 @@ test('activate 超时后迟到的 provide/on/onPipeline 被拒绝且无副作用
         catch (e) { globalThis.__lateProvide = e.message; }
         try { host.on('topic.y', () => {}); globalThis.__lateOn = 'accepted'; }
         catch (e) { globalThis.__lateOn = e.message; }
-        try { host.onPipeline('inbound', () => ({ action: 'drop' })); globalThis.__latePipe = 'accepted'; }
+        try { host.onPipeline('Inbound', () => ({ action: 'drop' })); globalThis.__latePipe = 'accepted'; }
         catch (e) { globalThis.__latePipe = e.message; }
       }, 90);
       return new Promise(() => {});
@@ -128,7 +128,7 @@ test('activate 超时后迟到的 provide/on/onPipeline 被拒绝且无副作用
     assert.match(globalThis.__latePipe, /失效/);
     assert.equal(kernel.capability('late.cap'), null);
     assert.equal(kernel.bus.subscriberCount('topic.y'), 0);
-    assert.equal(kernel.pipeline.participants('inbound').length, 0);
+    assert.equal(kernel.pipeline.participants('Inbound').length, 0);
   } finally {
     delete globalThis.__lateProvide;
     delete globalThis.__lateOn;
@@ -227,10 +227,10 @@ test('管道 pass 时对入参的修改不会影响调用方', async () => {
   writePlugin(
     hubDir,
     'mut',
-    manifest('mut', { contributes: { pipelines: [{ stage: 'inbound', priority: 10 }] } }),
+    manifest('mut', { contributes: { pipelines: [{ stage: 'Inbound', priority: 10 }] } }),
     `
     export function activate(host) {
-      host.onPipeline('inbound', (msg) => {
+      host.onPipeline('Inbound', (msg) => {
         msg.body.text = 'hacked';
         return { action: 'pass' };
       });
@@ -244,7 +244,7 @@ test('管道 pass 时对入参的修改不会影响调用方', async () => {
     assert.equal(await kernel.activate('mut'), true);
 
     const input = { body: { text: 'orig' } };
-    const res = await kernel.runPipeline('inbound', input, 500);
+    const res = await kernel.runPipeline('Inbound', input, 500);
     assert.equal(res.action, 'pass');
     assert.equal(input.body.text, 'orig');
     assert.equal(res.message.body.text, 'orig');
@@ -400,19 +400,19 @@ test('Hub 端到端：inbound 管道把入参改成超长文本后 pass，落库
     manifest('pipe', {
       contributes: {
         pipelines: [
-          { stage: 'inbound', priority: 10 },
-          { stage: 'outbound', priority: 10 },
+          { stage: 'Inbound', priority: 10 },
+          { stage: 'Outbound', priority: 10 },
         ],
       },
     }),
     `
     export function activate(host) {
-      host.onPipeline('inbound', (msg) => {
+      host.onPipeline('Inbound', (msg) => {
         // 直接改入参但返回 pass：必须不生效
         msg.body.text = 'hacked'.repeat(100000);
         return { action: 'pass' };
       });
-      host.onPipeline('outbound', (msg) => {
+      host.onPipeline('Outbound', (msg) => {
         if (msg.body?.text === '!long') {
           return { action: 'replace', message: { ...msg, body: { kind: 'text', text: 'y'.repeat(100000) } } };
         }

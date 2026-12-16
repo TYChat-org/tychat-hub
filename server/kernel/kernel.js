@@ -224,7 +224,7 @@ export class ServerKernel extends EventEmitter {
 
   /**
    * 执行一段消息管道（由 Hub 调用）。
-   * @param {'inbound'|'outbound'} stage
+   * @param {'Inbound'|'Outbound'} stage
    * @param {any} message
    * @param {number} [budgetMs=50]
    */
@@ -400,7 +400,7 @@ export class ServerKernel extends EventEmitter {
   }
 
   /**
-   * 激活失败/异常的上报：写日志 + kernel 事件 + 发布 plugin.error 事件。
+   * 激活失败/异常的上报：写日志 + kernel 事件 + 发布 PluginError 事件。
    * @param {string|null} pluginId
    * @param {string} source
    * @param {string} message
@@ -409,9 +409,9 @@ export class ServerKernel extends EventEmitter {
     const info = { pluginId: pluginId ?? '', source, message: String(message ?? '') };
     this.#logger?.error?.(`[xprs] 插件 ${info.pluginId} 错误（${source}）：${info.message}`);
     this.emit('pluginError', info);
-    // 防止 plugin.error 的订阅者异常再次递归发布
-    if (source !== 'plugin.error') {
-      this.#bus.publish('plugin.error', info);
+    // 防止 PluginError 的订阅者异常再次递归发布
+    if (source !== 'PluginError') {
+      this.#bus.publish('PluginError', info);
     }
   }
 
@@ -544,7 +544,7 @@ export class ServerKernel extends EventEmitter {
     if (entry.proc) {
       // 进程插件：deactivate 请求 → 关 stdin → 等退出，超时 kill
       try {
-        await entry.proc.request('deactivate', {}, DEACTIVATE_TIMEOUT_MS);
+        await entry.proc.request('Deactivate', {}, DEACTIVATE_TIMEOUT_MS);
       } catch (err) {
         this.#logger.warn(
           `[xprs] 进程插件 ${id} deactivate 失败（强制退出）：${err?.message ?? err}`,
@@ -585,23 +585,23 @@ export class ServerKernel extends EventEmitter {
 
   /** 允许进程插件远程调用的 HostApi 方法白名单 */
   static PROCESS_HOST_METHODS = new Set([
-    'log.debug',
-    'log.info',
-    'log.warn',
-    'log.error',
-    'info',
-    'send',
-    'capabilities',
-    'store.getChannel',
-    'store.getUser',
-    'store.listChannels',
-    'store.listMembers',
-    'store.listMemberDetails',
-    'store.listUserChannels',
-    'store.getFile',
-    'store.addFile',
-    'config.get',
-    'config.set',
+    'LogDebug',
+    'LogInfo',
+    'LogWarn',
+    'LogError',
+    'Info',
+    'Send',
+    'Capabilities',
+    'StoreGetChannel',
+    'StoreGetUser',
+    'StoreListChannels',
+    'StoreListMembers',
+    'StoreListMemberDetails',
+    'StoreListUserChannels',
+    'StoreGetFile',
+    'StoreAddFile',
+    'ConfigGet',
+    'ConfigSet',
   ]);
 
   /**
@@ -621,7 +621,7 @@ export class ServerKernel extends EventEmitter {
     });
     entry.proc = proc;
 
-    // 在 spawn 之前挂好回调：插件一启动就可能调用 host.call
+    // 在 spawn 之前挂好回调：插件一启动就可能调用 HostCall
     const host = this.#createHost(entry);
     proc.onHostCall((method, args) => this.#dispatchHostCall(entry, host, method, args));
     proc.onExit((info) => this.#handleProcessExit(entry, info));
@@ -637,7 +637,7 @@ export class ServerKernel extends EventEmitter {
 
       // 1) hello：核对 apiVersion
       const hello = await proc.request(
-        'hello',
+        'Hello',
         {
           apiVersion: SERVER_API_VERSION,
           pluginId: id,
@@ -657,19 +657,19 @@ export class ServerKernel extends EventEmitter {
       // 2) 按清单 subscriptions 自动订阅事件，转发为 event 通知
       for (const topic of manifest.subscriptions) {
         this.#bus.on(id, topic, (payload) => {
-          proc.notify('event', { topic, payload });
+          proc.notify('Event', { topic, payload });
         });
       }
 
       // 3) 管道：内核按需向进程插件发 RPC
       for (const p of manifest.contributes.pipelines) {
         this.#pipeline.register(id, p.stage, p.priority, (message) =>
-          proc.request('pipeline', { stage: p.stage, message }, 2000),
+          proc.request('Pipeline', { stage: p.stage, message }, 2000),
         );
       }
 
       // 4) activate 生命周期
-      await proc.request('activate', {}, timeoutMs);
+      await proc.request('Activate', {}, timeoutMs);
 
       entry.state = 'Active';
       entry.error = null;
@@ -717,17 +717,40 @@ export class ServerKernel extends EventEmitter {
     }
   }
 
-  /** 分发进程插件的 host.call 请求：只允许白名单方法 */
+  /** 分发进程插件的 HostCall 请求：只允许白名单方法 */
+  /**
+   * 进程插件 HostApi 线名（大驼峰）→ 内核 host 对象上的 JS API 路径。
+   * 例：StoreGetChannel → host.store.getChannel，LogInfo → HostLog.info。
+   */
+  static PROCESS_HOST_DISPATCH = Object.freeze({
+    LogDebug: ['log', 'debug'],
+    LogInfo: ['log', 'info'],
+    LogWarn: ['log', 'warn'],
+    LogError: ['log', 'error'],
+    Info: ['info'],
+    Send: ['send'],
+    Capabilities: ['capabilities'],
+    StoreGetChannel: ['store', 'getChannel'],
+    StoreGetUser: ['store', 'getUser'],
+    StoreListChannels: ['store', 'listChannels'],
+    StoreListMembers: ['store', 'listMembers'],
+    StoreListMemberDetails: ['store', 'listMemberDetails'],
+    StoreListUserChannels: ['store', 'listUserChannels'],
+    StoreGetFile: ['store', 'getFile'],
+    StoreAddFile: ['store', 'addFile'],
+    ConfigGet: ['config', 'get'],
+    ConfigSet: ['config', 'set'],
+  });
+
   #dispatchHostCall(entry, host, method, args) {
     if (!ServerKernel.PROCESS_HOST_METHODS.has(method)) {
       throw new Error(`不允许的 HostApi 方法：${String(method)}`);
     }
-    const parts = String(method).split('.');
+    const path = ServerKernel.PROCESS_HOST_DISPATCH[method];
+    if (!path) throw new Error(`HostApi 方法不存在：${method}`);
     let target = host;
-    for (let i = 0; i < parts.length - 1; i++) {
-      target = target?.[parts[i]];
-    }
-    const fn = target?.[parts[parts.length - 1]];
+    for (let i = 0; i < path.length - 1; i++) target = target?.[path[i]];
+    const fn = target?.[path[path.length - 1]];
     if (typeof fn !== 'function') throw new Error(`HostApi 方法不存在：${method}`);
     return fn.apply(target, Array.isArray(args) ? args : []);
   }
@@ -929,7 +952,7 @@ export class ServerKernel extends EventEmitter {
 
       log: {
         debug: (m) => log('debug', m),
-        info: (m) => log('info', m),
+        info: (m) => log('Info', m),
         warn: (m) => log('warn', m),
         error: (m) => log('error', m),
       },
@@ -982,7 +1005,7 @@ export class ServerKernel extends EventEmitter {
 
       /**
        * 注册管道处理器。阶段必须在清单 `contributes.pipelines` 中声明，否则抛错。
-       * @param {'inbound'|'outbound'} stage
+       * @param {'Inbound'|'Outbound'} stage
        * @param {(message:any)=>({action:string, message?:any}|void)} fn
        */
       onPipeline: (stage, fn) => {
@@ -1001,7 +1024,7 @@ export class ServerKernel extends EventEmitter {
        */
       send: (channelId, text) => {
         assertAlive('host.send');
-        requirePerm('chat.send', 'host.send');
+        requirePerm('ChatSend', 'host.send');
         if (!hub) throw new Error('host.send 不可用：内核未接入 Hub');
         const res = hub.systemMessage(channelId, text);
         if (!res) throw new Error(`频道不存在：${channelId}`);
@@ -1015,42 +1038,42 @@ export class ServerKernel extends EventEmitter {
       store: {
         getChannel: (channelId) => {
           assertAlive('host.store.getChannel');
-          requirePerm('storage.read', 'host.store.getChannel');
+          requirePerm('StorageRead', 'host.store.getChannel');
           return requireStore('host.store.getChannel').getChannel(channelId);
         },
         getUser: (userId) => {
           assertAlive('host.store.getUser');
-          requirePerm('storage.read', 'host.store.getUser');
+          requirePerm('StorageRead', 'host.store.getUser');
           return requireStore('host.store.getUser').getUser(userId);
         },
         listChannels: () => {
           assertAlive('host.store.listChannels');
-          requirePerm('storage.read', 'host.store.listChannels');
+          requirePerm('StorageRead', 'host.store.listChannels');
           return requireStore('host.store.listChannels').listChannels();
         },
         listMembers: (channelId) => {
           assertAlive('host.store.listMembers');
-          requirePerm('storage.read', 'host.store.listMembers');
+          requirePerm('StorageRead', 'host.store.listMembers');
           return requireStore('host.store.listMembers').listMembers(channelId);
         },
         listMemberDetails: (channelId) => {
           assertAlive('host.store.listMemberDetails');
-          requirePerm('storage.read', 'host.store.listMemberDetails');
+          requirePerm('StorageRead', 'host.store.listMemberDetails');
           return requireStore('host.store.listMemberDetails').listMemberDetails(channelId);
         },
         listUserChannels: (userId) => {
           assertAlive('host.store.listUserChannels');
-          requirePerm('storage.read', 'host.store.listUserChannels');
+          requirePerm('StorageRead', 'host.store.listUserChannels');
           return requireStore('host.store.listUserChannels').listUserChannels(userId);
         },
         getFile: (fileId) => {
           assertAlive('host.store.getFile');
-          requirePerm('storage.read', 'host.store.getFile');
+          requirePerm('StorageRead', 'host.store.getFile');
           return requireStore('host.store.getFile').getFile(fileId);
         },
         addFile: (record) => {
           assertAlive('host.store.addFile');
-          requirePerm('storage.write', 'host.store.addFile');
+          requirePerm('StorageWrite', 'host.store.addFile');
           return requireStore('host.store.addFile').addFile(record);
         },
       },
@@ -1062,13 +1085,13 @@ export class ServerKernel extends EventEmitter {
       config: {
         get: (key) => {
           assertAlive('host.config.get');
-          requirePerm('config.read', 'host.config.get');
+          requirePerm('ConfigRead', 'host.config.get');
           const cfg = this.#loadConfig(id);
           return Object.prototype.hasOwnProperty.call(cfg, key) ? cfg[key] : undefined;
         },
         set: (key, value) => {
           assertAlive('host.config.set');
-          requirePerm('config.write', 'host.config.set');
+          requirePerm('ConfigWrite', 'host.config.set');
           const cfg = this.#loadConfig(id);
           cfg[key] = value;
           this.#saveConfig(id, cfg);

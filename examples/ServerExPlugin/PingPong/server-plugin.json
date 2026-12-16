@@ -1,6 +1,6 @@
 {
   "apiVersion": 1,
-  "id": "pingpong",
+  "id": "PingPong",
   "name": "PingPong（进程外示例）",
   "version": "1.0.0",
   "description": "收到 !ping 后回复 pong 的独立进程插件示例",
@@ -9,6 +9,6 @@
     "type": "process",
     "entry": "main.mjs"
   },
-  "permissions": ["chat.send"],
-  "subscriptions": ["chat.message.stored"]
+  "permissions": ["ChatSend"],
+  "subscriptions": ["ChatMessageStored"]
 }

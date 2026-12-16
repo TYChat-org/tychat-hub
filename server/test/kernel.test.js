@@ -60,11 +60,11 @@ test('合法插件被登记为 Validated', async () => {
   const hubDir = makeHubDir();
   writePlugin(hubDir, 'hello', {
     ...tilde('hello'),
-    permissions: ['chat.send', 'storage.read'],
-    subscriptions: ['chat.message.stored'],
+    permissions: ['ChatSend', 'StorageRead'],
+    subscriptions: ['ChatMessageStored'],
     contributes: {
       capabilities: ['hello.demo'],
-      pipelines: [{ stage: 'inbound', priority: 50 }],
+      pipelines: [{ stage: 'Inbound', priority: 50 }],
     },
   });
 
@@ -77,9 +77,9 @@ test('合法插件被登记为 Validated', async () => {
   assert.equal(entry.manifest.id, 'hello');
   assert.equal(entry.manifest.runtime.entry, 'main.js');
   assert.equal(entry.manifest.runtime.activateTimeoutMs, 5000);
-  assert.deepEqual(entry.manifest.permissions, ['chat.send', 'storage.read']);
+  assert.deepEqual(entry.manifest.permissions, ['ChatSend', 'StorageRead']);
   assert.deepEqual(entry.manifest.contributes.capabilities, ['hello.demo']);
-  assert.deepEqual(entry.manifest.contributes.pipelines, [{ stage: 'inbound', priority: 50 }]);
+  assert.deepEqual(entry.manifest.contributes.pipelines, [{ stage: 'Inbound', priority: 50 }]);
   assert.equal(kernel.stateOf('hello'), 'Validated');
 });
 
@@ -169,13 +169,13 @@ test('_disabled_ 前缀与隐藏目录被跳过', async () => {
 
 test('未知权限只警告不拒绝', async () => {
   const hubDir = makeHubDir();
-  writePlugin(hubDir, 'warn', { ...tilde('warn'), permissions: ['chat.send', 'unknown.perm'] });
+  writePlugin(hubDir, 'warn', { ...tilde('warn'), permissions: ['ChatSend', 'unknown.perm'] });
 
   const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
   assert.equal(await kernel.scan(), 1);
 
   const entry = kernel.find('warn');
-  assert.deepEqual(entry.manifest.permissions, ['chat.send']);
+  assert.deepEqual(entry.manifest.permissions, ['ChatSend']);
   assert.equal(entry.warnings.length, 1);
   assert.match(entry.warnings[0], /unknown\.perm/);
 });
