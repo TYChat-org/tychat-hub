@@ -12,7 +12,7 @@
  */
 
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -139,8 +139,14 @@ export class ServerKernel extends EventEmitter {
     this.#hub = hub;
     this.#store = store;
     this.#dataDir = dataDir ?? null;
-    this.#bus = new ServerEventBus({ logger: this.#logger });
-    this.#pipeline = new ServerPipeline({ logger: this.#logger });
+    this.#bus = new ServerEventBus({
+      logger: this.#logger,
+      onError: (e) => this.#reportPluginError(e.pluginId, e.topic, e.message),
+    });
+    this.#pipeline = new ServerPipeline({
+      logger: this.#logger,
+      onError: (e) => this.#reportPluginError(e.pluginId, `pipeline:${e.stage}`, e.message),
+    });
     this.#registry = new CapabilityRegistry();
     this.#trust = new TrustStore(this.#pluginDir);
     this.#trustPolicy = ['enforce', 'warn', 'off'].includes(trustPolicy)
@@ -247,11 +253,21 @@ export class ServerKernel extends EventEmitter {
 
   /**
    * 扫描 ServerExPlugin/ 并校验每个插件的清单。
-   * 幂等：每次调用清空上一次结果重新扫描（会先停掉已激活的插件）。
+   * 安全约束：有插件正在运行时拒绝重扫（会清空注册表），需先 stopAll()，
+   * 或显式 `scan({ force: true })` 让内核先停掉全部插件再扫。
+   * @param {{force?: boolean}} [options]
    * @returns {Promise<number>} 合法插件数
    */
-  async scan() {
-    if ([...this.#plugins.values()].some((p) => p.state === 'Active')) {
+  async scan({ force = false } = {}) {
+    const busy = [...this.#plugins.values()].filter(
+      (p) => p.state === 'Active' || p.state === 'Starting' || p.state === 'Stopping',
+    );
+    if (busy.length > 0) {
+      if (!force) {
+        throw new Error(
+          `有 ${busy.length} 个插件正在运行，先 stopAll() 再 scan()，或使用 scan({ force: true })`,
+        );
+      }
       await this.stopAll();
     }
 
@@ -311,6 +327,8 @@ export class ServerKernel extends EventEmitter {
         module: null,
         proc: null,
         error: null,
+        generation: 0,
+        lock: null,
       });
     }
 
@@ -344,6 +362,7 @@ export class ServerKernel extends EventEmitter {
 
   /**
    * 激活一个插件：加载入口模块 → 调用 activate(host)。
+   * 同一插件的生命周期操作串行执行（并发 activate/deactivate 不会重入）。
    * 失败（加载错误 / 未导出 activate / 抛错 / 超时）只把该插件标为 Failed，不抛出。
    * @param {string} id
    * @returns {Promise<boolean>}
@@ -354,7 +373,55 @@ export class ServerKernel extends EventEmitter {
       this.#logger.warn(`[xprs] 激活失败：找不到插件 ${id}`);
       return false;
     }
+    return this.#withLock(entry, () => this.#activateLocked(entry));
+  }
+
+  /** 同一 entry 的生命周期操作串行队列（避免并发 activate/deactivate 重入） */
+  async #withLock(entry, fn) {
+    const prev = entry.lock;
+    let release;
+    const mine = new Promise((resolve) => {
+      release = resolve;
+    });
+    entry.lock = mine;
+    if (prev) {
+      try {
+        await prev;
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      return await fn();
+    } finally {
+      if (entry.lock === mine) entry.lock = null;
+      release();
+    }
+  }
+
+  /**
+   * 激活失败/异常的上报：写日志 + kernel 事件 + 发布 plugin.error 事件。
+   * @param {string|null} pluginId
+   * @param {string} source
+   * @param {string} message
+   */
+  #reportPluginError(pluginId, source, message) {
+    const info = { pluginId: pluginId ?? '', source, message: String(message ?? '') };
+    this.#logger?.error?.(`[xprs] 插件 ${info.pluginId} 错误（${source}）：${info.message}`);
+    this.emit('pluginError', info);
+    // 防止 plugin.error 的订阅者异常再次递归发布
+    if (source !== 'plugin.error') {
+      this.#bus.publish('plugin.error', info);
+    }
+  }
+
+  /**
+   * @param {any} entry
+   */
+  async #activateLocked(entry) {
+    const id = entry.manifest.id;
     if (entry.state === 'Active') return true;
+    if (entry.state === 'Starting' || entry.state === 'Stopping') return false;
 
     // ---- 信任检查（S4）----
     if (this.#trustPolicy !== 'off') {
@@ -386,6 +453,8 @@ export class ServerKernel extends EventEmitter {
       }
     }
 
+    // 新的激活代际：上一次激活的 host 对象立即失效（迟到的 provide/on 等会被拒绝）
+    entry.generation += 1;
     entry.state = 'Armed';
     this.#emitState(entry, null);
 
@@ -395,8 +464,12 @@ export class ServerKernel extends EventEmitter {
 
     let lifecycle = null;
     try {
-      const mod = await this.#loadEntry(entry);
-      entry.module = mod;
+      // 模块缓存：同一 entry 再次激活复用已加载模块，不重复执行顶层副作用
+      let mod = entry.module;
+      if (!mod) {
+        mod = await this.#loadEntry(entry);
+        entry.module = mod;
+      }
 
       lifecycle = extractLifecycle(mod);
       if (!lifecycle) throw new Error('插件未导出 activate(host)');
@@ -430,13 +503,36 @@ export class ServerKernel extends EventEmitter {
   }
 
   /**
-   * 停用一个插件：调用 deactivate()，超时强制标记 Stopped。
+   * 停用一个插件：先级联停用依赖它的插件，再调用 deactivate()，超时强制标记 Stopped。
    * @param {string} id
    * @returns {Promise<boolean>}
    */
   async deactivate(id) {
     const entry = this.#plugins.get(id);
     if (!entry) return false;
+    return this.#withLock(entry, async () => {
+      if (entry.state === 'Active') {
+        await this.#cascadeDeactivate(id);
+      }
+      return this.#deactivateLocked(entry);
+    });
+  }
+
+  /** 先停用所有（传递）依赖 id 的 Active 插件（先停最深的依赖者） */
+  async #cascadeDeactivate(id) {
+    for (const [pid, p] of [...this.#plugins.entries()]) {
+      if (p.state !== 'Active') continue;
+      if (!p.manifest.requires.plugins.includes(id)) continue;
+      await this.#withLock(p, async () => {
+        if (p.state !== 'Active') return true;
+        await this.#cascadeDeactivate(pid);
+        return this.#deactivateLocked(p);
+      });
+    }
+  }
+
+  async #deactivateLocked(entry) {
+    const id = entry.manifest.id;
     if (entry.state !== 'Active') {
       if (entry.state === 'Stopped') return true;
       return false;
@@ -461,7 +557,11 @@ export class ServerKernel extends EventEmitter {
       try {
         const lifecycle = extractLifecycle(entry.module);
         if (lifecycle?.deactivate) {
-          await withTimeout(Promise.resolve().then(() => lifecycle.deactivate()), DEACTIVATE_TIMEOUT_MS, `deactivate(${id})`);
+          await withTimeout(
+            Promise.resolve().then(() => lifecycle.deactivate()),
+            DEACTIVATE_TIMEOUT_MS,
+            `deactivate(${id})`,
+          );
         }
       } catch (err) {
         this.#logger.warn(`[xprs] 插件 ${id} 停用异常（强制停止）：${err?.message ?? err}`);
@@ -469,8 +569,9 @@ export class ServerKernel extends EventEmitter {
     }
 
     entry.state = 'Stopped';
-    entry.module = null;
-    // 撤销该插件的全部贡献：事件订阅与管道
+    // 让本次激活的 host 全部失效（迟到的回调不能再改内核）
+    entry.generation += 1;
+    // 撤销该插件的全部贡献：事件订阅、管道与能力
     this.#bus.unsubscribePlugin(id);
     this.#pipeline.unregisterPlugin(id);
     this.#registry.unregisterPlugin(id);
@@ -529,8 +630,7 @@ export class ServerKernel extends EventEmitter {
       entry.state = 'Starting';
       this.#emitState(entry, null);
 
-      this.#registry.register(id, manifest.contributes.capabilities);
-
+      // 进程插件不能 provide 可调用实现对象：contributes.capabilities 只做声明，不登记
       proc.start();
 
       const timeoutMs = manifest.runtime.activateTimeoutMs;
@@ -548,8 +648,10 @@ export class ServerKernel extends EventEmitter {
         },
         timeoutMs,
       );
-      if (hello && hello.apiVersion !== undefined && hello.apiVersion !== SERVER_API_VERSION) {
-        throw new Error(`插件声明的 apiVersion ${hello.apiVersion} 与内核不兼容`);
+      if (!hello || hello.apiVersion !== SERVER_API_VERSION) {
+        throw new Error(
+          `插件 hello 未返回兼容的 apiVersion（内核支持 ${SERVER_API_VERSION}，收到 ${JSON.stringify(hello)}）`,
+        );
       }
 
       // 2) 按清单 subscriptions 自动订阅事件，转发为 event 通知
@@ -606,9 +708,12 @@ export class ServerKernel extends EventEmitter {
 
     if (entry.state === 'Active' || entry.state === 'Starting') {
       entry.state = 'Failed';
-      entry.error = `插件进程退出（code=${info.code}, signal=${info.signal}）`;
+      entry.error = info?.error
+        ? `插件进程异常：${info.error}`
+        : `插件进程退出（code=${info.code}, signal=${info.signal}）`;
       this.#logger.error(`[xprs] 进程插件 ${id} 意外退出：${entry.error}`);
       this.#emitState(entry, entry.error);
+      this.#reportPluginError(id, 'process.exit', entry.error);
     }
   }
 
@@ -725,12 +830,36 @@ export class ServerKernel extends EventEmitter {
     return cycles;
   }
 
-  /** 停止所有已激活的插件（逆序）。@returns {Promise<void>} */
+  /** 停止所有已激活的插件（拓扑逆序：先停依赖者，再停被依赖者）。@returns {Promise<void>} */
   async stopAll() {
-    const ids = [...this.#plugins.keys()].reverse();
-    for (const id of ids) {
-      await this.deactivate(id);
+    const order = this.#topoOrder();
+    for (const id of [...order].reverse()) {
+      const e = this.#plugins.get(id);
+      if (!e) continue;
+      if (e.state === 'Active' || e.state === 'Starting' || e.state === 'Stopping') {
+        await this.deactivate(id);
+      }
     }
+  }
+
+  /** 按 requires.plugins 拓扑排序（被依赖者在先）；有环时跳过回边 */
+  #topoOrder() {
+    const ids = new Set(this.#plugins.keys());
+    const visited = new Set();
+    const order = [];
+    const visit = (id, stack) => {
+      if (visited.has(id) || stack.has(id)) return;
+      stack.add(id);
+      const e = this.#plugins.get(id);
+      for (const dep of e?.manifest.requires.plugins ?? []) {
+        if (ids.has(dep)) visit(dep, stack);
+      }
+      stack.delete(id);
+      visited.add(id);
+      order.push(id);
+    };
+    for (const id of ids) visit(id, new Set());
+    return order;
   }
 
   // -------------------------------------------------------------------------
@@ -783,6 +912,18 @@ export class ServerKernel extends EventEmitter {
       throw new Error(`${action} 不可用：内核未接入 Store`);
     };
 
+    // 激活上下文守卫：activate 超时/失败/停用或已开始新一代激活后，旧 host
+    // 的副作用调用（provide/on/onPipeline/send/store 写/config 写）一律拒绝，
+    // 保证「停用/失败后贡献全部回滚」不被迟到回调破坏。
+    const gen = entry.generation;
+    const assertAlive = (action) => {
+      if (entry.generation !== gen || (entry.state !== 'Starting' && entry.state !== 'Active')) {
+        const err = new Error(`插件 ${id} 的激活上下文已失效（${action}）`);
+        err.code = 'CONTEXT_STALE';
+        throw err;
+      }
+    };
+
     return {
       plugin: { id, name, version },
 
@@ -810,6 +951,7 @@ export class ServerKernel extends EventEmitter {
        * Hub 通过 kernel.capability(name) 取到它。
        */
       provide: (name, impl) => {
+        assertAlive('host.provide');
         if (!entry.manifest.contributes.capabilities.includes(name)) {
           throw new Error(`能力未在清单 contributes.capabilities 中声明：${name}`);
         }
@@ -824,6 +966,7 @@ export class ServerKernel extends EventEmitter {
        * @returns {()=>void} 取消订阅
        */
       on: (topic, fn) => {
+        assertAlive('host.on');
         if (!entry.manifest.subscriptions.includes(topic)) {
           throw new Error(`事件主题未在清单 subscriptions 中声明：${topic}`);
         }
@@ -833,6 +976,7 @@ export class ServerKernel extends EventEmitter {
 
       /** 取消本插件在某主题上的全部订阅 */
       off: (topic) => {
+        assertAlive('host.off');
         this.#bus.off(id, topic);
       },
 
@@ -842,6 +986,7 @@ export class ServerKernel extends EventEmitter {
        * @param {(message:any)=>({action:string, message?:any}|void)} fn
        */
       onPipeline: (stage, fn) => {
+        assertAlive('host.onPipeline');
         const decl = entry.manifest.contributes.pipelines.find((p) => p.stage === stage);
         if (!decl) {
           throw new Error(`管道阶段未在清单 contributes.pipelines 中声明：${stage}`);
@@ -855,6 +1000,7 @@ export class ServerKernel extends EventEmitter {
        * @returns {{id:string, seq:number}}
        */
       send: (channelId, text) => {
+        assertAlive('host.send');
         requirePerm('chat.send', 'host.send');
         if (!hub) throw new Error('host.send 不可用：内核未接入 Hub');
         const res = hub.systemMessage(channelId, text);
@@ -868,34 +1014,42 @@ export class ServerKernel extends EventEmitter {
        */
       store: {
         getChannel: (channelId) => {
+          assertAlive('host.store.getChannel');
           requirePerm('storage.read', 'host.store.getChannel');
           return requireStore('host.store.getChannel').getChannel(channelId);
         },
         getUser: (userId) => {
+          assertAlive('host.store.getUser');
           requirePerm('storage.read', 'host.store.getUser');
           return requireStore('host.store.getUser').getUser(userId);
         },
         listChannels: () => {
+          assertAlive('host.store.listChannels');
           requirePerm('storage.read', 'host.store.listChannels');
           return requireStore('host.store.listChannels').listChannels();
         },
         listMembers: (channelId) => {
+          assertAlive('host.store.listMembers');
           requirePerm('storage.read', 'host.store.listMembers');
           return requireStore('host.store.listMembers').listMembers(channelId);
         },
         listMemberDetails: (channelId) => {
+          assertAlive('host.store.listMemberDetails');
           requirePerm('storage.read', 'host.store.listMemberDetails');
           return requireStore('host.store.listMemberDetails').listMemberDetails(channelId);
         },
         listUserChannels: (userId) => {
+          assertAlive('host.store.listUserChannels');
           requirePerm('storage.read', 'host.store.listUserChannels');
           return requireStore('host.store.listUserChannels').listUserChannels(userId);
         },
         getFile: (fileId) => {
+          assertAlive('host.store.getFile');
           requirePerm('storage.read', 'host.store.getFile');
           return requireStore('host.store.getFile').getFile(fileId);
         },
         addFile: (record) => {
+          assertAlive('host.store.addFile');
           requirePerm('storage.write', 'host.store.addFile');
           return requireStore('host.store.addFile').addFile(record);
         },
@@ -907,11 +1061,13 @@ export class ServerKernel extends EventEmitter {
        */
       config: {
         get: (key) => {
+          assertAlive('host.config.get');
           requirePerm('config.read', 'host.config.get');
           const cfg = this.#loadConfig(id);
           return Object.prototype.hasOwnProperty.call(cfg, key) ? cfg[key] : undefined;
         },
         set: (key, value) => {
+          assertAlive('host.config.set');
           requirePerm('config.write', 'host.config.set');
           const cfg = this.#loadConfig(id);
           cfg[key] = value;
@@ -940,7 +1096,11 @@ export class ServerKernel extends EventEmitter {
   }
 
   #saveConfig(id, obj) {
-    mkdirSync(join(this.#pluginDir, '.config'), { recursive: true });
-    writeFileSync(this.#configFile(id), JSON.stringify(obj, null, 2));
+    const dir = join(this.#pluginDir, '.config');
+    mkdirSync(dir, { recursive: true });
+    const file = this.#configFile(id);
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(obj, null, 2));
+    renameSync(tmp, file);
   }
 }

@@ -13,7 +13,7 @@
  * 这里做的是「清单内容是否被管理员认过」的记账。
  */
 
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export class TrustStore {
@@ -47,10 +47,11 @@ export class TrustStore {
   /** 记下「这个插件当前的清单哈希已被管理员确认」 */
   confirm(id, hash) {
     mkdirSync(this.#dir, { recursive: true });
-    writeFileSync(
-      join(this.#dir, `${id}.json`),
-      JSON.stringify({ hash, confirmedAt: Date.now() }, null, 2),
-    );
+    const file = join(this.#dir, `${id}.json`);
+    const tmp = `${file}.${process.pid}.tmp`;
+    // 原子写：临时文件 + rename，避免写到一半留下损坏的信任记录
+    writeFileSync(tmp, JSON.stringify({ hash, confirmedAt: Date.now() }, null, 2));
+    renameSync(tmp, file);
   }
 
   /** 撤销信任 */

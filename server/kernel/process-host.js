@@ -14,8 +14,35 @@
  */
 
 import { spawn } from 'node:child_process';
+import { dirname } from 'node:path';
+
+/** 子进程环境变量白名单（不让插件进程继承 Hub 的全部环境，如凭据/密钥） */
+const ENV_ALLOW = [
+  'PATH', 'Path', 'SYSTEMROOT', 'SystemRoot', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC',
+  'TEMP', 'TMP', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA',
+  'OS', 'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS', 'PROGRAMDATA',
+];
+
+/**
+ * 构造子进程环境：白名单继承 + 插件标识。
+ * @param {string} pluginId
+ * @param {string} pluginDir
+ */
+function buildChildEnv(pluginId, pluginDir) {
+  /** @type {Record<string, string>} */
+  const env = {};
+  for (const key of ENV_ALLOW) {
+    if (process.env[key] !== undefined) env[key] = /** @type {string} */ (process.env[key]);
+  }
+  env.TYCHAT_PLUGIN_ID = pluginId;
+  env.TYCHAT_PLUGIN_DIR = pluginDir;
+  return env;
+}
 
 export class ProcessHost {
+  /** stdout 单行缓冲上限：防止插件疯狂输出撑爆 Hub 内存 */
+  static MAX_LINE_BYTES = 1024 * 1024;
+
   /** @type {import('node:child_process').ChildProcess|null} */
   #child = null;
   /** @type {string} */
@@ -79,10 +106,13 @@ export class ProcessHost {
       this.#resolveExit = resolve;
     });
 
+    const pluginDir = dirname(this.#entryFile);
     const child = spawn(process.execPath, [this.#entryFile, ...this.#args], {
+      // 插件进程的 cwd 固定为插件目录：相对路径不再落到 Hub 当前目录
+      cwd: pluginDir,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-      env: { ...process.env, TYCHAT_PLUGIN_ID: this.#pluginId },
+      env: buildChildEnv(this.#pluginId, pluginDir),
     });
 
     this.#child = child;
@@ -191,6 +221,24 @@ export class ProcessHost {
 
   #onData(chunk) {
     this.#buffer += chunk;
+
+    if (this.#buffer.length > ProcessHost.MAX_LINE_BYTES) {
+      const child = this.#child;
+      this.#logger?.warn?.(
+        `[plugin:${this.#pluginId}] stdout 单行超过 ${ProcessHost.MAX_LINE_BYTES} 字节，终止插件进程`,
+      );
+      this.#handleExit({
+        code: null,
+        signal: null,
+        error: `stdout 单行超过 ${ProcessHost.MAX_LINE_BYTES} 字节`,
+      });
+      try {
+        child?.kill();
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
 
     let idx;
     while ((idx = this.#buffer.indexOf('\n')) >= 0) {

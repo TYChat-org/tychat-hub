@@ -32,9 +32,19 @@ export class CapabilityRegistry {
    */
   provide(name, pluginId, impl) {
     if (typeof name !== 'string' || name.length === 0) return;
+    // 冲突规则：一个能力在任一时刻只能有一个提供者；
+    // 后来者直接失败（不静默覆盖、也不靠"最先 provide"碰运气）
+    const existing = this.#impls.get(name);
+    if (existing) {
+      for (const other of existing.keys()) {
+        if (other !== pluginId) {
+          throw new Error(`能力 ${name} 已被插件 ${other} 提供（冲突）`);
+        }
+      }
+    }
     if (!this.#map.has(name)) this.#map.set(name, new Set());
     this.#map.get(name).add(pluginId);
-    if (!this.#impls.has(name)) this.#impls.set(name, new Map());
+    if (!existing) this.#impls.set(name, new Map());
     this.#impls.get(name).set(pluginId, impl);
   }
 

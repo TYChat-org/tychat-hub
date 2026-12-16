@@ -1,6 +1,6 @@
 # XPR-Server 插件内核方案（服务端 · apiVersion 1）
 
-> 状态：**已全部实施（S0–S6，2026-12-16）**
+> 状态：**已实施 S0–S6（2026-12-16，含评审修复）**；§11 中标注 🧭 规划的 HostApi 尚未实现
 > 适用对象：TYChat Hub（`server/`，Node 24，零 npm 依赖）
 > 目标：让服务端能力（文件传输、机器人、审计、传输协议、存储）以插件形式接入，
 > 内核保持最小；插件放在 Hub 安装目录下的 `ServerExPlugin/`。
@@ -72,24 +72,25 @@
 ```
 ExPlugin/hub/                       ← Hub 插件安装目录
 ├── server/                         ← 现有 Hub 代码
-│   ├── hub.js  store.js  files.js …
+│   ├── hub.js  store.js  admin.js …
 │   └── kernel/                     ← XPR-Server 内核（随 Hub 发布）
-│       ├── index.js                对外入口：createKernel(hub, options)
-│       ├── kernel.js               扫描 / 校验 / 加载 / 生命周期
-│       ├── manifest.js             server-plugin.json 解析与校验
-│       ├── host-api.js             插件可调用的能力对象
-│       ├── event-bus.js            事件订阅与派发
-│       ├── pipeline.js             inbound / outbound 管道
-│       ├── registry.js             能力注册表
-│       └── trust.js                清单哈希信任（可选）
+│       ├── index.js                对外导出（ServerKernel / ProcessHost 等）
+│       ├── kernel.js               扫描 / 校验 / 加载 / 生命周期 / HostApi 构造
+│       ├── manifest.js             server-plugin.json 解析、校验与目录指纹
+│       ├── event-bus.js            事件订阅与派发（异步异常隔离 + 克隆隔离）
+│       ├── pipeline.js             inbound / outbound 管道（克隆隔离）
+│       ├── registry.js             能力注册表（provide 冲突拒绝）
+│       ├── trust.js                信任记录（目录指纹，原子写）
+│       └── process-host.js         进程外插件宿主（S6，stdio JSON-RPC）
 ├── ServerExPlugin/                 ← 插件目录（仓库根同名，打包进 hub 安装目录）
+│   ├── _sdk/server-plugin.mjs     进程外插件 SDK（下划线开头 = 内部目录，不扫描）
 │   ├── files/                      ← 已迁移的 files 插件（S5）
 │   │   ├── server-plugin.json
 │   │   ├── main.mjs
 │   │   └── file-service.mjs
 │   └── <id>/                       ← 其它插件
 │       ├── server-plugin.json
-│       └── main.js
+│       └── main.mjs                ← 或 main.js / main.cjs
 └── node/node.exe                   ← Hub 自带的 Node 运行时
 ```
 
@@ -134,7 +135,7 @@ ExPlugin/hub/                       ← Hub 插件安装目录
 | `name` / `version` | 是 | 展示用；version 建议 SemVer |
 | `runtime.type` | 是 | `in-process`（内核内 `import()`）或 `process`（独立 Node 子进程，见 §17） |
 | `runtime.args` | 否 | 仅 `process`：传给子进程的参数数组（字符串） |
-| `runtime.entry` | in-process 必需 | 必须是插件目录内的 `.js`/`.cjs`，路径穿越拒绝 |
+| `runtime.entry` | 是 | 插件目录内已存在的文件；`.mjs` / `.js` / `.cjs` 均可（内核用 `import()` 加载，ESM 命名导出与 CJS `module.exports` 都支持）；路径穿越拒绝 |
 | `runtime.activateTimeoutMs` | 否 | 默认 5000 |
 | `requires.serverApi` | 否 | 默认 1；整数上限比较 |
 | `permissions` | 否 | 见 §10；未知权限名忽略并记警告 |
@@ -148,13 +149,15 @@ ExPlugin/hub/                       ← Hub 插件安装目录
 
 | 模块 | 职责 | 不做什么 |
 |---|---|---|
-| `kernel.js` | 扫描 `ServerExPlugin/`、校验、按依赖顺序加载、`activate/deactivate`、状态机、错误隔离 | 不认识具体业务 |
-| `manifest.js` | 解析与校验清单、路径穿越防护、兼容未知字段 | 不执行插件代码 |
-| `host-api.js` | 构造注入给插件的 `host` 对象：事件、管道、发送、Store 受限访问、HTTP 路由、日志 | 不直接暴露内部私有字段 |
-| `event-bus.js` | 主题 → 订阅者；异步投递队列；单回调异常隔离 | 不关心 payload 内容 |
-| `pipeline.js` | 按 priority 顺序询问参与插件；`pass` / `drop` / `replace`；总预算超时按 `pass` | 不做业务判断 |
-| `registry.js` | 能力名 → 提供者；`capabilities()` 供诊断/UI | 不做权限校验 |
-| `trust.js` | 首次启用 / 清单变化时要求管理员确认（可选，S4） | 不是安全沙箱 |
+| `kernel.js` | 扫描 `ServerExPlugin/`、校验、按依赖拓扑激活、`activate/deactivate`（串行锁 + generation 守卫）、状态机、错误隔离、构造 `host` 对象 | 不认识具体业务 |
+| `manifest.js` | 解析与校验清单、路径穿越防护、兼容未知字段、**目录指纹**（清单 + 全部代码文件） | 不执行插件代码 |
+| `event-bus.js` | 主题 → 订阅者；异步入队；同步/异步异常隔离并上报；payload 克隆隔离；队列满丢弃计数 + 警告 | 不关心 payload 内容 |
+| `pipeline.js` | 按 priority 顺序询问参与插件；`pass` / `drop` / `replace`；总预算超时按 `pass`；入参按插件克隆 | 不做业务判断 |
+| `registry.js` | 能力名 → 提供者与实现对象；`provide` 冲突拒绝；`capabilities()` 供诊断/UI | 不做权限校验 |
+| `trust.js` | 首次启用 / 目录指纹变化时要求管理员确认；记录原子写 | 不是安全沙箱 |
+| `process-host.js` | 进程外插件宿主：spawn + stdio NDJSON JSON-RPC；cwd=插件目录、env 白名单、stdout 行上限、崩溃回收 | 不做权限校验 |
+
+> 说明：`host` 对象由 `kernel.js` 的 `#createHost()` 构造；没有单独的 `host-api.js` 模块（早期设计稿里的文件名）。
 
 ---
 
@@ -172,6 +175,10 @@ Discovered → Validated → Armed → Starting ──activate()──▶ Active
 - `deactivate()` 同样有超时（默认 3s）；超时后强制标记 `Stopped` 并记日志。
 - 卸载/禁用：先 `deactivate`，再撤销其事件订阅、管道、能力、HTTP 路由。
 - 依赖：`requires.plugins`（S4 起）——缺失则停在 `Armed`，不阻塞其它插件。
+- **串行锁**：同一插件的 `activate`/`deactivate` 排队执行，并发调用不会重入。
+- **generation 守卫**：每次激活/停用 generation +1；旧 `host` 的 `provide/on/onPipeline/send/store.*/config.*` 调用抛 `CONTEXT_STALE`。
+- **依赖级联**：停用被依赖插件时，先级联停用依赖它的插件；`stopAll()` 按拓扑逆序停用（先依赖者、后被依赖者）。
+- **scan 安全约束**：有插件运行时 `scan()` 会拒绝，需先 `stopAll()` 或 `scan({ force: true })`。
 - 状态变化经 `kernel.onState(id, fn)` 暴露给 Hub 日志与管理命令。
 
 ---
@@ -250,44 +257,60 @@ Discovered → Validated → Armed → Starting ──activate()──▶ Active
 
 ## 11. HostApi（插件 `activate(host)` 拿到的对象）
 
+> 图例：**✅ 已实现**（S0–S6）；**🧭 规划未实现**（不在 v1 范围内，文档不代表现状）。
+
 ```js
-// 生命周期
-host.onReady(fn)            // Hub 已开始监听
-host.onShutdown(fn)         // Hub 正在关闭
-host.log.info/warn/error    // 写入 Hub 日志（带 pluginId 前缀）
+// ✅ 身份、日志与信息
+host.plugin                 // { id, name, version }
+host.log.info/warn/error/debug
+host.info()                 // { serverId, port, name, onlineCount, dataDir }
 
-// 事件
-host.on(topic, fn)          // 需在清单 subscriptions 声明
-host.off(topic, fn)
+// ✅ 生命周期（进程内）：插件导出 activate(host) / deactivate()
+//    进程外：内核发 hello → activate 请求 → deactivate 请求（见 §17）
 
-// 管道
-host.onPipeline(stage, fn)  // fn(message) → {action, message?}；需在清单声明
+// ✅ 事件（需在清单 subscriptions 声明）
+host.on(topic, fn)          // fn 可以 async；reject 被捕获并上报 plugin.error
+host.off(topic)
 
-// 发送（以插件身份）
-host.send(channelId, text)  // 系统消息/插件消息
-host.sendTo(userId, env)    // 定向
-host.broadcast(env)         // 扇出
+// ✅ 管道（需在清单 contributes.pipelines 声明）
+host.onPipeline(stage, fn)  // fn(message) → { action, message? }；message 是克隆副本
 
-// 受限 Store 访问（不是原始 SQL）
+// ✅ 能力
+host.provide(name, impl)    // 需在清单 contributes.capabilities 声明；同一能力只允许一个提供者
+host.capabilities()         // [{ name, providers }]
+
+// ✅ 发送（需要 chat.send 权限）
+host.send(channelId, text)  // 以 system 身份发消息并广播
+
+// ✅ 受限 Store 访问（不是原始 SQL，不暴露 DatabaseSync）
 host.store.getChannel(id)
 host.store.getUser(id)
 host.store.listMembers(channelId)
+host.store.listMemberDetails(channelId)
 host.store.listChannels()
-host.store.appendMessage(record)   // 需要 chat.send 权限
+host.store.listUserChannels(userId)
+host.store.getFile(fileId)
+host.store.addFile(record)  // 需要 storage.write 权限
 
-// HTTP 路由（文件插件用）
-host.http.route(method, path, handler)   // 由内核委托给 Hub 的 HTTP 服务
+// ✅ 插件私有配置（ServerExPlugin/.config/<id>.json，原子写）
+host.config.get(key) / set(key, value)   // 需要 config.read / config.write
+
+// 🧭 规划（未实现，留待后续版本）
+host.onReady(fn) / host.onShutdown(fn)    // 现在可用事件 server.ready / server.stopping
+host.sendTo(userId, env)                  // Hub 尚无公开的定向发送接口
+host.broadcast(env)
+host.store.appendMessage(record)
+host.store.ensureTable(...)
+host.http.route(method, path, handler)    // 插件自己 net.listen（如 files）
 host.http.port
-
-// 配置与信息
-host.config.get(key) / set(key, value)
-host.info()                 // {serverId, port, name, onlineCount}
-host.capabilities()         // 当前已注册能力
 ```
 
 **边界原则**：`host.store` 只暴露语义化方法，**不给 `DatabaseSync` 实例**——插件不能
-直接跑 SQL 改表（防止绕过内核与破坏 schema）；确有需要时走 `storage.write` 权限 +
-内核提供的 `host.store.ensureTable()` 之类的受限入口。
+直接跑 SQL 改表（防止绕过内核与破坏 schema）。
+
+**激活上下文守卫**：`host` 与某一次激活（generation）绑定。activate 超时/失败/停用，
+或已开始新一代激活后，旧 host 的 `provide/on/off/onPipeline/send/store.*/config.*`
+调用一律抛 `CONTEXT_STALE`，迟到的副作用不会写回内核。
 
 ---
 
@@ -297,7 +320,7 @@ host.capabilities()         // 当前已注册能力
 |---|---|---|
 | 插件目录 | `ExPlugin/` | `ServerExPlugin/` |
 | 清单 | `plugin.json` | `server-plugin.json` |
-| 运行形态 | 进程外为主 + 内置 | **进程内为主** + 进程外（预留） |
+| 运行形态 | 进程外为主 + 内置 | **进程内为主** + 进程外（S6 已实现） |
 | 宿主入口 | `Kernel` 类（C++） | `createKernel(hub, options)` |
 | 事件 | 13 个主题 | 13 个主题（§8） |
 | 管道 | outbound 为主 | inbound + outbound |
@@ -385,3 +408,27 @@ host.capabilities()         // 当前已注册能力
 - 插件进程崩溃 / 退出 → 状态 `Failed`，事件订阅、管道、能力全部撤销。
 - SDK：`ServerExPlugin/_sdk/server-plugin.mjs` 的 `definePlugin({ activate, deactivate })`，`host` 是 RPC 代理（`host.on` / `host.onPipeline` 在本地登记，转发由内核按清单执行）。
 - 示例：`examples/ServerExPlugin/pingpong/`；复制到 `ServerExPlugin/pingpong/` 后重启 Hub，执行 `trust pingpong` 启用。
+
+---
+
+## 18. 2026-12-16 评审修复记录
+
+| 评审问题 | 修复 |
+|---|---|
+| 异步事件订阅者 reject → unhandledRejection 崩进程 | `event-bus.js`：`flushNow` 检查 handler 返回值 Promise，`ret.then(undefined, onError)`；kernel `#reportPluginError` 写日志 + `pluginError` 事件 + 发布 `plugin.error` |
+| 超时/失败后迟到 `provide`/`on`/`onPipeline` 留下副作用 | kernel 给每个 `host` 绑定 generation 守卫；`provide/on/off/onPipeline/send/store.*/config.*` 检查 generation + 状态（`CONTEXT_STALE`） |
+| 生命周期并发重入 | `#withLock(entry, fn)` 串行队列；`activate`/`deactivate` 走锁 |
+| 依赖级联缺失 / stopAll 非拓扑逆序 | `deactivate` 先 `#cascadeDeactivate` 停用依赖者（含传递）；`#topoOrder()` 拓扑排序，`stopAll` 逆序 |
+| 管道/事件共享引用被绕过校验 | pipeline 每个插件拿到 `structuredClone` 的独立副本，仅显式 `replace` 生效；event-bus publish + 每订阅者克隆；Hub 发布用 `#projectMessage` 白名单投影；outbound replace 增加类型/长度校验 |
+| `server.stopping` 永远收不到 | `main()` shutdown 顺序改为：publish `server.stopping` → 等 setImmediate 派发 → `kernel.stopAll()` |
+| 进程宿主边界：stdout 无上限 / env+cwd 继承 | `process-host.js`：`MAX_LINE_BYTES = 1 MiB` 超限终止；`cwd = 插件目录`；env 白名单 + `TYCHAT_PLUGIN_ID`/`TYCHAT_PLUGIN_DIR`；`hello` 必须返回匹配 `apiVersion` 否则失败；进程插件不注册 capabilities |
+| files 首次启用无指引 | README 增「服务端插件首次启用」：`trust files` 后重启；`main()` 启动输出会列出未信任插件与提示 |
+| 文档与实现漂移 | 文档 §4/§6/§11/§12 更新（删除不存在的 `host-api.js`，未实现 HostApi 标 🧭 规划，入口扩展名修正） |
+| 信任只哈希清单文本 | 指纹改为目录内容：清单 + 全部非 `.` 开头文件（相对路径 + 内容） |
+| 事件队列静默丢 / plugin.error 未发布 | 队列满记 warn（首次及每 100 次）；`plugin.error` 事件由 `#reportPluginError` 发布；process 崩溃也上报 |
+| 能力冲突无规则 / 进程外能力占 providers | `registry.provide` 冲突抛错（后来者激活失败）；进程插件不 register capabilities |
+| 配置/信任写入非原子 | `renameSync` 原子替换（`.tmp` 临时文件） |
+| 重复 activate 重复执行模块顶层副作用 | 模块缓存在 `entry.module`（同一扫描周期内复用），停用不再清空 |
+| 运行时 `scan()` 会停掉全部插件 | `scan()` 有活跃插件时拒绝，需 `stopAll()` 或 `scan({ force: true })` |
+
+**仍未做（评审轻微项，留待后续）**：越权审计落盘（当前 200 条内存环形 + `audit` 事件 + 日志）；进程外插件的资源配额 / 进程树限制。

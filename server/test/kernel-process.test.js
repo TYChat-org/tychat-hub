@@ -57,7 +57,7 @@ async function waitUntil(pred, timeoutMs = 3000) {
 }
 
 /** 生成一个不依赖 SDK 的最小进程插件脚本（内联协议实现） */
-function workerCode({ activateBody = '', pipelineBody = '', helloApiVersion = '1' } = {}) {
+function workerCode({ activateBody = '', pipelineBody = '', helloResult = '{ apiVersion: 1 }' } = {}) {
   return `
 import process from 'node:process';
 import readline from 'node:readline';
@@ -94,7 +94,7 @@ rl.on('line', (line) => {
   }
 
   if (msg.method === 'hello') {
-    write({ jsonrpc: '2.0', id: msg.id, result: { apiVersion: ${helloApiVersion} } });
+    write({ jsonrpc: '2.0', id: msg.id, result: ${helloResult} });
     return;
   }
 
@@ -261,7 +261,7 @@ test('进程外插件崩溃：状态变为 Failed 且错误信息含退出', asy
 test('进程外插件 hello 返回不兼容 apiVersion → Failed', async () => {
   const hubDir = makeHubDir();
   const { store, hub } = makeHub();
-  writeWorker(hubDir, 'worker', { helloApiVersion: '999' });
+  writeWorker(hubDir, 'worker', { helloResult: '{ apiVersion: 999 }' });
 
   const kernel = new ServerKernel({ hubDir, hub, store, trustPolicy: 'off', logger: silent });
   try {
@@ -325,6 +325,79 @@ test('SDK + 示例插件 pingpong：独立进程收到事件后回复 pong', asy
       body: { kind: 'text', text: '!ping' },
     });
     await waitUntil(() => store.lastMessage('#general')?.body?.text === 'pong');
+  } finally {
+    await teardown(kernel, store);
+  }
+});
+
+
+test('进程外插件 hello 未返回 apiVersion → Failed', async () => {
+  const hubDir = makeHubDir();
+  const { store, hub } = makeHub();
+  writeWorker(hubDir, 'worker', { helloResult: '{}' });
+
+  const kernel = new ServerKernel({ hubDir, hub, store, trustPolicy: 'off', logger: silent });
+  try {
+    await kernel.scan();
+    assert.equal(await kernel.activate('worker'), false);
+    assert.equal(kernel.stateOf('worker'), 'Failed');
+    assert.match(kernel.find('worker').error, /apiVersion/);
+  } finally {
+    await teardown(kernel, store);
+  }
+});
+
+test('进程外插件进程的 cwd 是插件目录，env 只继承白名单', async () => {
+  const hubDir = makeHubDir();
+  const { store, hub } = makeHub();
+  process.env.TYCHAT_TEST_SECRET = 'top-secret';
+
+  writeWorker(
+    hubDir,
+    'worker',
+    {
+      activateBody: `
+        await callHost('send', ['#general', [
+          process.cwd(),
+          process.env.TYCHAT_TEST_SECRET ?? 'absent',
+          process.env.TYCHAT_PLUGIN_ID ?? '',
+        ].join('|')]);
+      `,
+    },
+    { permissions: ['chat.send'] },
+  );
+
+  const kernel = new ServerKernel({ hubDir, hub, store, trustPolicy: 'off', logger: silent });
+  try {
+    await kernel.scan();
+    assert.equal(await kernel.activate('worker'), true);
+
+    const text = store.lastMessage('#general')?.body?.text ?? '';
+    const [cwd, secret, pid] = text.split('|');
+    assert.match(cwd, /ServerExPlugin/);
+    assert.equal(secret, 'absent');
+    assert.equal(pid, 'worker');
+  } finally {
+    delete process.env.TYCHAT_TEST_SECRET;
+    await teardown(kernel, store);
+  }
+});
+
+test('进程外插件 stdout 单行溢出会终止进程并标 Failed', async () => {
+  const hubDir = makeHubDir();
+  const { store, hub } = makeHub();
+  writeWorker(hubDir, 'worker', {
+    activateBody: `
+      setTimeout(() => { process.stdout.write('x'.repeat(2 * 1024 * 1024)); }, 30);
+    `,
+  });
+
+  const kernel = new ServerKernel({ hubDir, hub, store, trustPolicy: 'off', logger: silent });
+  try {
+    await kernel.scan();
+    assert.equal(await kernel.activate('worker'), true);
+    await waitUntil(() => kernel.stateOf('worker') === 'Failed', 4000);
+    assert.match(kernel.find('worker').error, /stdout/);
   } finally {
     await teardown(kernel, store);
   }

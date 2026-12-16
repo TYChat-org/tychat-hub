@@ -262,7 +262,9 @@ test('scan 会先停用已激活插件再重新扫描', async () => {
   await kernel.activate('rescan');
   assert.equal(kernel.stateOf('rescan'), 'Active');
 
-  await kernel.scan();
+  // 运行中直接重扫会被拒绝（避免清空注册表），需显式 force 或先 stopAll
+  await assert.rejects(() => kernel.scan(), /正在运行/);
+  await kernel.scan({ force: true });
   assert.equal(globalThis.__xprsS1Rescan, 'stopped');
   assert.equal(kernel.stateOf('rescan'), 'Validated');
 

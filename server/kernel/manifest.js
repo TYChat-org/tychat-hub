@@ -6,7 +6,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 
 /** 契约版本，与 docs/server-plugin-kernel.md 保持一致 */
@@ -289,8 +289,60 @@ export function parseManifestFile(pluginDir) {
 
   const result = validateManifest(raw, pluginDir);
   if (result.manifest) {
-    // 清单指纹：信任记录与「清单是否变化」都基于它
-    result.manifest.hash = createHash('sha256').update(buffer).digest('hex');
+    // 目录指纹：清单 + 插件目录内全部代码/静态文件（跳过 .trusted/.config 等运行期目录）。
+    // 只哈希清单的话，改入口脚本不会让信任失效——评审指出的漏洞。
+    result.manifest.hash = hashPluginDir(pluginDir, buffer);
   }
   return result;
+}
+
+/**
+ * 插件目录内容指纹（sha256）。
+ * 覆盖 server-plugin.json（原始字节）与目录内全部文件（相对路径 + 内容），
+ * 跳过以 `.` 开头的目录/文件（.trusted、.config 等运行期数据）。
+ * @param {string} pluginDir
+ * @param {Buffer} manifestBuffer
+ * @returns {string}
+ */
+function hashPluginDir(pluginDir, manifestBuffer) {
+  const hash = createHash('sha256');
+  hash.update('manifest\0');
+  hash.update(manifestBuffer);
+
+  const walk = (dir, rel) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue; // 运行期数据目录
+      if (rel === '' && entry.name === 'server-plugin.json') continue; // 已计入
+      const abs = join(dir, entry.name);
+      const relPath = rel ? `${rel}/${entry.name}` : entry.name;
+      let st;
+      try {
+        st = statSync(abs);
+      } catch {
+        continue;
+      }
+      if (st.isDirectory()) {
+        walk(abs, relPath);
+        continue;
+      }
+      if (!st.isFile()) continue;
+      hash.update('\0file\0');
+      hash.update(relPath);
+      hash.update('\0');
+      try {
+        hash.update(readFileSync(abs));
+      } catch {
+        /* 读不到就只计路径 */
+      }
+    }
+  };
+  walk(pluginDir, '');
+  return hash.digest('hex');
 }

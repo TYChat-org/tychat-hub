@@ -72,6 +72,7 @@ test('清单改动后信任失效，需重新确认', async () => {
 
   // 改一个字节
   writePlugin(hubDir, 'demo', { ...manifest('demo'), description: '改了' });
+  await kernel.stopAll();
   await kernel.scan();
 
   const ti = kernel.trustInfo('demo');

@@ -1,16 +1,17 @@
 /**
- * 服务端消息管道（XPR-Server S3）。
+ * 服务端消息管道（XPR-Server S3，2026-12-16 评审修复）。
  *
  * 按 priority 升序询问参与插件：
  *   pass    继续下一个
  *   drop    立即终止，消息不落库 / 不广播
- *   replace 替换消息后继续
+ *   replace 用返回的新 message 替换后继续
  *
  * 整条管道有总预算（默认 50 ms）：到期按 pass 放行，并忽略之后的回包。
- * 单个插件的回调抛异常或超时只记日志，不影响其它插件。
+ * 单个插件的回调抛异常/超时/reject 只记录并上报，不影响其它插件。
  *
- * 进程内插件是同步/异步 JS 函数，无法被抢占：若某个回调里写了同步死循环，
- * 整个 Hub 会被拖住——这是进程内形态的固有代价（见 docs/server-plugin-kernel.md）。
+ * **快照隔离（评审修复）**：每个插件拿到的是 message 的独立克隆。
+ * 插件返回 `pass` 时对入参做的任何修改都会被丢弃；只有显式返回
+ * `{ action: 'replace', message }` 才生效。调用方传入的对象也不会被改动。
  */
 
 /**
@@ -22,9 +23,12 @@ export class ServerPipeline {
   #participants = new Map();
   /** @type {any} */
   #logger;
+  /** @type {((e:{pluginId:string, stage:string, message:string})=>void)|null} */
+  #onError;
 
-  constructor({ logger = null } = {}) {
+  constructor({ logger = null, onError = null } = {}) {
     this.#logger = logger;
+    this.#onError = onError;
   }
 
   /**
@@ -61,7 +65,8 @@ export class ServerPipeline {
    */
   async run(stage, message, budgetMs = 50) {
     const list = this.participants(stage);
-    let current = message;
+    // 克隆输入：调用方的对象不会被插件直接改到
+    let current = cloneMessage(message);
     let action = 'pass';
     let decidedBy = null;
     let timedOut = false;
@@ -79,20 +84,30 @@ export class ServerPipeline {
         break; // 预算耗尽：按 pass 放行
       }
 
+      // 每个插件独立副本：pass 时它改的东西不会被下一个插件或调用方看到
+      const input = cloneMessage(current);
+
       try {
-        const res = await raceTimeout(Promise.resolve().then(() => p.fn(current)), remaining);
+        const res = await raceTimeout(Promise.resolve().then(() => p.fn(input)), remaining);
         if (res && res.action === 'drop') {
-          return { action: 'drop', message: current, decidedBy: p.pluginId, timedOut: false };
+          return { action: 'drop', message: cloneMessage(current), decidedBy: p.pluginId, timedOut: false };
         }
         if (res && res.action === 'replace' && res.message && typeof res.message === 'object') {
-          current = res.message;
+          // 只认显式 replace 返回的新对象
+          current = cloneMessage(res.message);
           action = 'replace';
           decidedBy = p.pluginId;
         }
       } catch (err) {
+        const msg = err?.message ?? String(err);
         this.#logger?.warn?.(
-          `[xprs] 管道插件 ${p.pluginId} 执行失败/超时，按 pass 继续：${err?.message ?? err}`,
+          `[xprs] 管道插件 ${p.pluginId} 执行失败/超时，按 pass 继续：${msg}`,
         );
+        try {
+          this.#onError?.({ pluginId: p.pluginId, stage, message: msg });
+        } catch {
+          /* ignore */
+        }
       }
     }
 
@@ -114,4 +129,16 @@ function raceTimeout(promise, ms) {
   return Promise.race([promise, timeout]).finally(() => {
     if (timer) clearTimeout(timer);
   });
+}
+
+/**
+ * @param {any} value
+ * @returns {any}
+ */
+function cloneMessage(value) {
+  try {
+    return structuredClone(value);
+  } catch {
+    return value;
+  }
 }

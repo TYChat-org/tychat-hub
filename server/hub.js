@@ -752,6 +752,20 @@ export class Hub {
   // 聊天
   // =========================================================================
 
+  /**
+   * 发布给插件的事件 payload 白名单投影：不把 Store 内部对象直接泄给插件，
+   * 只保留对外信封字段（EventBus 还会再做一次克隆隔离）。
+   */
+  #projectMessage(env) {
+    /** @type {Record<string, any>} */
+    const out = {};
+    for (const key of ['id', 'type', 'ts', 'seq', 'from', 'to', 'reply_to']) {
+      if (env[key] !== undefined) out[key] = env[key];
+    }
+    if (env.body && typeof env.body === 'object') out.body = env.body;
+    return out;
+  }
+
   async #onChatSend(client, env) {
     const body = env.body ?? {};
     let kind = typeof body.kind === 'string' ? body.kind : 'text';
@@ -881,7 +895,7 @@ export class Hub {
       return;
     }
 
-    this.#kernel?.publish('chat.message.stored', result.message);
+    this.#kernel?.publish('chat.message.stored', this.#projectMessage(result.message));
 
     // 先 ack，保证发送方拿到权威 seq
     this.#send(
@@ -900,11 +914,22 @@ export class Hub {
         return; // 已 ack、已落库，只是不扇出
       }
       if (outbound.action === 'replace' && outbound.message && typeof outbound.message === 'object') {
-        out = { ...out, body: outbound.message.body ?? out.body };
+        const rb = outbound.message.body;
+        // 只接受文本改写，并与 inbound 一样做长度/类型校验，防止插件塞入非法内容
+        if (
+          out.body?.kind === 'text' &&
+          rb &&
+          typeof rb === 'object' &&
+          typeof rb.text === 'string' &&
+          rb.text.length > 0 &&
+          rb.text.length <= MAX_TEXT_LEN
+        ) {
+          out = { ...out, body: { kind: 'text', text: rb.text } };
+        }
       }
     }
 
-    this.#kernel?.publish('chat.message.broadcast', out);
+    this.#kernel?.publish('chat.message.broadcast', this.#projectMessage(out));
 
     // 再扇出（含发送者，客户端按 id 去重）
     if (target === 'user') {
@@ -1165,8 +1190,14 @@ async function main() {
     const failed = results.filter((r) => !r.ok);
     console.log(
       `  插件     : ${pluginCount} 个` +
-        (failed.length ? `（${failed.length} 个失败：${failed.map((r) => r.id).join(', ')}）` : ''),
+        (failed.length ? `（${failed.length} 个未启用：${failed.map((r) => r.id).join(', ')}）` : ''),
     );
+    const untrusted = failed
+      .filter((r) => /未被信任|重新确认信任/.test(kernel.find(r.id)?.error ?? ''))
+      .map((r) => r.id);
+    if (untrusted.length > 0) {
+      console.log(`  需要信任 : ${untrusted.join(', ')}（在控制台执行 trust <插件id> 后重启即可启用）`);
+    }
   } else {
     console.log('  插件     : 无（ServerExPlugin 为空或不存在）');
   }
@@ -1232,6 +1263,12 @@ async function main() {
     if (closing) return;
     closing = true;
     console.log(`\n收到 ${sig}，正在关闭 ...`);
+
+    // 先广播 server.stopping 并让事件队列派发完，再停插件；
+    // 否则 stopAll 会先撤销订阅，插件永远收不到停止通知。
+    kernel.publish('server.stopping', { reason: sig });
+    await new Promise((resolve) => setImmediate(resolve));
+
     await kernel.stopAll();
     if (discovery) await discovery.stop();
     await hub.close();
