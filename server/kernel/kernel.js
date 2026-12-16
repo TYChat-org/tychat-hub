@@ -20,7 +20,8 @@ import { ServerEventBus } from './event-bus.js';
 import { ServerPipeline } from './pipeline.js';
 import { CapabilityRegistry } from './registry.js';
 import { TrustStore } from './trust.js';
-import { parseManifestFile } from './manifest.js';
+import { parseManifestFile, SERVER_API_VERSION } from './manifest.js';
+import { ProcessHost } from './process-host.js';
 
 export const PLUGIN_DIR_NAME = 'ServerExPlugin';
 
@@ -282,7 +283,7 @@ export class ServerKernel extends EventEmitter {
 
       const folder = entry.name;
       if (folder.startsWith('.')) continue; // .trusted、.backups 等内部目录
-      if (folder.toLowerCase().startsWith('_disabled_')) continue;
+      if (folder.startsWith('_')) continue; // _sdk、_disabled_* 等内部目录
 
       const dir = join(this.#pluginDir, folder);
       const result = parseManifestFile(dir);
@@ -308,6 +309,7 @@ export class ServerKernel extends EventEmitter {
         dir,
         warnings: result.warnings,
         module: null,
+        proc: null,
         error: null,
       });
     }
@@ -329,6 +331,11 @@ export class ServerKernel extends EventEmitter {
   /** 当前状态；不存在返回 null */
   stateOf(id) {
     return this.#plugins.get(id)?.state ?? null;
+  }
+
+  /** 进程外插件的 ProcessHost（未启用/不存在返回 null，诊断用） */
+  procOf(id) {
+    return this.#plugins.get(id)?.proc ?? null;
   }
 
   // -------------------------------------------------------------------------
@@ -382,6 +389,10 @@ export class ServerKernel extends EventEmitter {
     entry.state = 'Armed';
     this.#emitState(entry, null);
 
+    if (entry.manifest.runtime.type === 'process') {
+      return this.#activateProcess(entry);
+    }
+
     let lifecycle = null;
     try {
       const mod = await this.#loadEntry(entry);
@@ -434,13 +445,27 @@ export class ServerKernel extends EventEmitter {
     entry.state = 'Stopping';
     this.#emitState(entry, null);
 
-    try {
-      const lifecycle = extractLifecycle(entry.module);
-      if (lifecycle?.deactivate) {
-        await withTimeout(Promise.resolve().then(() => lifecycle.deactivate()), DEACTIVATE_TIMEOUT_MS, `deactivate(${id})`);
+    if (entry.proc) {
+      // 进程插件：deactivate 请求 → 关 stdin → 等退出，超时 kill
+      try {
+        await entry.proc.request('deactivate', {}, DEACTIVATE_TIMEOUT_MS);
+      } catch (err) {
+        this.#logger.warn(
+          `[xprs] 进程插件 ${id} deactivate 失败（强制退出）：${err?.message ?? err}`,
+        );
       }
-    } catch (err) {
-      this.#logger.warn(`[xprs] 插件 ${id} 停用异常（强制停止）：${err?.message ?? err}`);
+      const proc = entry.proc;
+      entry.proc = null;
+      await proc.shutdown(1500);
+    } else {
+      try {
+        const lifecycle = extractLifecycle(entry.module);
+        if (lifecycle?.deactivate) {
+          await withTimeout(Promise.resolve().then(() => lifecycle.deactivate()), DEACTIVATE_TIMEOUT_MS, `deactivate(${id})`);
+        }
+      } catch (err) {
+        this.#logger.warn(`[xprs] 插件 ${id} 停用异常（强制停止）：${err?.message ?? err}`);
+      }
     }
 
     entry.state = 'Stopped';
@@ -451,6 +476,155 @@ export class ServerKernel extends EventEmitter {
     this.#registry.unregisterPlugin(id);
     this.#emitState(entry, null);
     return true;
+  }
+
+  // -------------------------------------------------------------------------
+  // 进程外插件（S6）
+  // -------------------------------------------------------------------------
+
+  /** 允许进程插件远程调用的 HostApi 方法白名单 */
+  static PROCESS_HOST_METHODS = new Set([
+    'log.debug',
+    'log.info',
+    'log.warn',
+    'log.error',
+    'info',
+    'send',
+    'capabilities',
+    'store.getChannel',
+    'store.getUser',
+    'store.listChannels',
+    'store.listMembers',
+    'store.listMemberDetails',
+    'store.listUserChannels',
+    'store.getFile',
+    'store.addFile',
+    'config.get',
+    'config.set',
+  ]);
+
+  /**
+   * 激活进程外插件：spawn → hello 握手 → 订阅事件/管道 → activate 请求。
+   * 任何一步失败都清理子进程并标 Failed。
+   */
+  async #activateProcess(entry) {
+    const id = entry.manifest.id;
+    const manifest = entry.manifest;
+
+    const entryAbs = resolve(entry.dir, manifest.runtime.entry);
+    const proc = new ProcessHost({
+      pluginId: id,
+      entryFile: entryAbs,
+      args: manifest.runtime.args ?? [],
+      logger: this.#logger,
+    });
+    entry.proc = proc;
+
+    // 在 spawn 之前挂好回调：插件一启动就可能调用 host.call
+    const host = this.#createHost(entry);
+    proc.onHostCall((method, args) => this.#dispatchHostCall(entry, host, method, args));
+    proc.onExit((info) => this.#handleProcessExit(entry, info));
+
+    try {
+      entry.state = 'Starting';
+      this.#emitState(entry, null);
+
+      this.#registry.register(id, manifest.contributes.capabilities);
+
+      proc.start();
+
+      const timeoutMs = manifest.runtime.activateTimeoutMs;
+
+      // 1) hello：核对 apiVersion
+      const hello = await proc.request(
+        'hello',
+        {
+          apiVersion: SERVER_API_VERSION,
+          pluginId: id,
+          name: manifest.name,
+          version: manifest.version,
+          subscriptions: manifest.subscriptions,
+          pipelines: manifest.contributes.pipelines,
+        },
+        timeoutMs,
+      );
+      if (hello && hello.apiVersion !== undefined && hello.apiVersion !== SERVER_API_VERSION) {
+        throw new Error(`插件声明的 apiVersion ${hello.apiVersion} 与内核不兼容`);
+      }
+
+      // 2) 按清单 subscriptions 自动订阅事件，转发为 event 通知
+      for (const topic of manifest.subscriptions) {
+        this.#bus.on(id, topic, (payload) => {
+          proc.notify('event', { topic, payload });
+        });
+      }
+
+      // 3) 管道：内核按需向进程插件发 RPC
+      for (const p of manifest.contributes.pipelines) {
+        this.#pipeline.register(id, p.stage, p.priority, (message) =>
+          proc.request('pipeline', { stage: p.stage, message }, 2000),
+        );
+      }
+
+      // 4) activate 生命周期
+      await proc.request('activate', {}, timeoutMs);
+
+      entry.state = 'Active';
+      entry.error = null;
+      this.#emitState(entry, null);
+      return true;
+    } catch (err) {
+      await this.#cleanupProcess(entry);
+      entry.state = 'Failed';
+      entry.error = err?.message ?? String(err);
+      this.#logger.error(`[xprs] 进程插件 ${id} 激活失败：${entry.error}`);
+      this.#emitState(entry, entry.error);
+      return false;
+    }
+  }
+
+  /** 清理进程插件：停子进程 + 撤销订阅/管道/能力 */
+  async #cleanupProcess(entry) {
+    const id = entry.manifest.id;
+    if (entry.proc) {
+      const proc = entry.proc;
+      entry.proc = null;
+      await proc.shutdown(800);
+    }
+    this.#bus.unsubscribePlugin(id);
+    this.#pipeline.unregisterPlugin(id);
+    this.#registry.unregisterPlugin(id);
+  }
+
+  /** 进程意外退出：撤销贡献并标 Failed（主动 stop 期间 state=Stopping，不标） */
+  #handleProcessExit(entry, info) {
+    const id = entry.manifest.id;
+    if (entry.proc) entry.proc = null;
+    this.#bus.unsubscribePlugin(id);
+    this.#pipeline.unregisterPlugin(id);
+    this.#registry.unregisterPlugin(id);
+
+    if (entry.state === 'Active' || entry.state === 'Starting') {
+      entry.state = 'Failed';
+      entry.error = `插件进程退出（code=${info.code}, signal=${info.signal}）`;
+      this.#logger.error(`[xprs] 进程插件 ${id} 意外退出：${entry.error}`);
+      this.#emitState(entry, entry.error);
+    }
+  }
+
+  /** 分发进程插件的 host.call 请求：只允许白名单方法 */
+  #dispatchHostCall(entry, host, method, args) {
+    if (!ServerKernel.PROCESS_HOST_METHODS.has(method)) {
+      throw new Error(`不允许的 HostApi 方法：${String(method)}`);
+    }
+    const parts = String(method).split('.');
+    let target = host;
+    for (let i = 0; i < parts.length - 1; i++) {
+      target = target?.[parts[i]];
+    }
+    const fn = target?.[parts[parts.length - 1]];
+    if (typeof fn !== 'function') throw new Error(`HostApi 方法不存在：${method}`);
+    return fn.apply(target, Array.isArray(args) ? args : []);
   }
 
   /**

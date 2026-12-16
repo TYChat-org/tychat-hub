@@ -96,8 +96,8 @@ export function validateManifest(raw, pluginDir) {
     errors.push('缺少 runtime');
   } else {
     const type = raw.runtime.type;
-    if (type !== 'in-process') {
-      errors.push(`不支持的 runtime.type：${String(type)}（v1 仅支持 in-process）`);
+    if (type !== 'in-process' && type !== 'process') {
+      errors.push(`不支持的 runtime.type：${String(type)}（支持 in-process / process）`);
     }
 
     const entryAbs = resolveInside(pluginDir, raw.runtime.entry);
@@ -107,10 +107,23 @@ export function validateManifest(raw, pluginDir) {
       errors.push('runtime.entry 文件不存在');
     }
 
+    const args = [];
+    if (raw.runtime.args !== undefined) {
+      if (!Array.isArray(raw.runtime.args)) {
+        errors.push('runtime.args 必须是数组');
+      } else {
+        for (const a of raw.runtime.args) {
+          if (typeof a !== 'string') errors.push('runtime.args 项必须是字符串');
+          else args.push(a);
+        }
+      }
+    }
+
     const timeout = raw.runtime.activateTimeoutMs;
     runtime = {
-      type: 'in-process',
+      type: type === 'process' ? 'process' : 'in-process',
       entry: entryAbs ? relative(resolve(pluginDir), entryAbs) : null,
+      args,
       activateTimeoutMs:
         Number.isInteger(timeout) && timeout > 0 ? timeout : DEFAULT_ACTIVATE_TIMEOUT_MS,
     };

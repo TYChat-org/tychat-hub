@@ -1,6 +1,6 @@
 # XPR-Server 插件内核方案（服务端 · apiVersion 1）
 
-> 状态：**设计定稿，待实施**
+> 状态：**已全部实施（S0–S6，2026-12-16）**
 > 适用对象：TYChat Hub（`server/`，Node 24，零 npm 依赖）
 > 目标：让服务端能力（文件传输、机器人、审计、传输协议、存储）以插件形式接入，
 > 内核保持最小；插件放在 Hub 安装目录下的 `ServerExPlugin/`。
@@ -38,7 +38,7 @@
 
 ## 3. 关键决策：运行形态
 
-**服务端插件默认「进程内（in-process）Node 模块」，进程外（process）留作后续。**
+**服务端插件默认「进程内（in-process）Node 模块」；进程外（process）形态已在 S6 落地（见 §17）。**
 
 | | 进程内（首选） | 进程外（可选） |
 |---|---|---|
@@ -132,7 +132,8 @@ ExPlugin/hub/                       ← Hub 插件安装目录
 | `apiVersion` | 是 | 整数；`> 1` 拒绝加载并提示升级 Hub |
 | `id` | 是 | `[A-Za-z0-9_-]{1,64}`，全局唯一，重复时后扫描者拒绝 |
 | `name` / `version` | 是 | 展示用；version 建议 SemVer |
-| `runtime.type` | 是 | v1 只接受 `in-process`；`process` 预留（S6） |
+| `runtime.type` | 是 | `in-process`（内核内 `import()`）或 `process`（独立 Node 子进程，见 §17） |
+| `runtime.args` | 否 | 仅 `process`：传给子进程的参数数组（字符串） |
 | `runtime.entry` | in-process 必需 | 必须是插件目录内的 `.js`/`.cjs`，路径穿越拒绝 |
 | `runtime.activateTimeoutMs` | 否 | 默认 5000 |
 | `requires.serverApi` | 否 | 默认 1；整数上限比较 |
@@ -335,7 +336,7 @@ host.capabilities()         // 当前已注册能力
 | **S3** ✅ | EventBus + 管道（inbound/outbound，预算、drop/replace） | 一个"!ping → pong"服务端机器人插件跑通。**已完成 2026-12-16**：`event-bus.js` / `pipeline.js`；`host.on/off/onPipeline`（未声明即抛错）；`hub.js` 的 `#onChatSend` 接入 inbound/outbound 管道并改 async + 串行队列；已发布事件见下 |
 | **S4** ✅ | 能力注册表 + 权限审计 + 清单哈希信任 + 依赖检查 | 未授权调用被打日志；清单变更要求重新确认。**已完成 2026-12-16**：`registry.js`、`trust.js`；`trustPolicy`（`enforce` 默认 / `warn` / `off`）；`requires.plugins` 拓扑排序与环检测；审计 `auditLog()` + `audit` 事件；控制台 `plugins/trust/untrust`；`kernel-s4.test.js` 11 项 |
 | **S5** ✅ | 把 `files.js` 迁成 `files` 插件；`auth.ok` 字段保持兼容 | 断点续传、token 撤销、多客户端并发仍通过现有测试。**已完成 2026-12-16**：`server/files.js` → `ServerExPlugin/files/`（清单 + `main.mjs` + `file-service.mjs`）；HostApi 增 `host.provide(name, impl)`、`host.info().dataDir`、`host.store.addFile`（`storage.write`）；Hub 改为 `kernel.capability('file.transfer')` 取提供者；`package.ps1` 补打包 `kernel/` 与 `ServerExPlugin/`；`kernel-files-plugin.test.js` 3 项 |
-| **S6** | 进程外插件形态（stdio JSON-RPC，对齐客户端 XPR 协议） | 一个独立 node 进程插件能收发事件 |
+| **S6** ✅ | 进程外插件形态（stdio JSON-RPC，对齐客户端 XPR 协议） | 一个独立 node 进程插件能收发事件。**已完成 2026-12-16**：`process-host.js`（spawn + NDJSON JSON-RPC + 超时/崩溃回收）；清单支持 `runtime.type: process` 与 `args`；内核按清单自动订阅事件并转发、管道走 RPC、`host.call` 白名单；SDK `ServerExPlugin/_sdk/server-plugin.mjs`；示例 `examples/ServerExPlugin/pingpong/`；`kernel-process.test.js` 7 项 |
 
 ---
 
@@ -343,13 +344,13 @@ host.capabilities()         // 当前已注册能力
 
 | 风险 | 说明 | 缓解 |
 |---|---|---|
-| **同步死循环拖死 Hub** | 进程内无抢占，Node 单线程 | 文档声明；异常捕获；S6 进程外 |
+| **同步死循环拖死 Hub** | 进程内无抢占，Node 单线程 | 文档声明；异常捕获；需要隔离时改用 `runtime.type: process`（进程外） |
 | **插件绕过 HostApi** | 可 `require('fs')`/`node:sqlite` | 权限仅审计；装插件 = 管理员信任 |
 | **Store schema 被改坏** | 插件自行建表/改表 | HostApi 不暴露 DB 对象；留 `ensureTable` 受限入口 |
 | **管道占用事件循环** | 同步回调在消息热路径上 | 50ms 预算 + 步进检测；禁止在管道内做 IO |
 | **文件插件迁移回归** | 客户端 `auth.ok` 字段与 token 生命周期 | 保持字段名；断开撤销 token 必须有测试 |
 
-**v1 不做**：热重载、插件市场、签名校验、跨进程插件（S6 才做）、细粒度资源配额。
+**v1 不做**：热重载、插件市场、签名校验、细粒度资源配额。
 
 ---
 
@@ -359,3 +360,28 @@ host.capabilities()         // 当前已注册能力
 2. **运行形态**：接受「进程内 = 管理员信任、不做沙箱」；`permissions` 仅对 HostApi 调用强制。
 3. **迁移时机**：**先建内核（S0–S4），再把 `files.js` 迁成 `files` 插件（S5）**。
 4. **权限强制**：v1 就强制——仅对 HostApi 调用强制，不对直接 `require('node:fs')` 等原生模块强制。
+
+---
+
+## 17. 进程外插件（S6，已实现 2026-12-16）
+
+清单 `runtime.type: "process"`，`runtime.entry` 是入口脚本（内核用当前 Node 运行时启动），可选 `runtime.args`。
+
+协议：stdio 上 **NDJSON 的 JSON-RPC 2.0**（一行一条）。
+
+| 方向 | 方法 | 说明 |
+|---|---|---|
+| 内核 → 插件 | `hello` | 携带 `{apiVersion, pluginId, name, version, subscriptions, pipelines}`；插件回 `{apiVersion}` |
+| 内核 → 插件 | `activate` | 生命周期入口；插件抛错/超时 → Failed |
+| 内核 → 插件 | `deactivate` | 优雅停用；随后内核关 stdin，超时 kill |
+| 内核 → 插件 | `pipeline` | `{stage, message}` → `{action, message?}` |
+| 插件 → 内核 | `host.call` | `{method, args}`，白名单方法：`log.*` / `info` / `send` / `capabilities` / `store.*` / `config.*`；回 `result` 或 `error` |
+| 内核 → 插件（通知） | `event` | `{topic, payload}`；按清单 `subscriptions` 自动订阅转发（无需插件再调 `host.on`） |
+
+约束与边界：
+
+- 进程插件**不能**注册能力实现对象（`provide` 不在 `host.call` 白名单里）；`contributes.capabilities` 只做声明。
+- 管道走 RPC 往返；Hub 的 inbound/outbound 预算默认 50ms，进程往返超时按 `pass` 放行（这是预算设计的一部分，不是故障）。
+- 插件进程崩溃 / 退出 → 状态 `Failed`，事件订阅、管道、能力全部撤销。
+- SDK：`ServerExPlugin/_sdk/server-plugin.mjs` 的 `definePlugin({ activate, deactivate })`，`host` 是 RPC 代理（`host.on` / `host.onPipeline` 在本地登记，转发由内核按清单执行）。
+- 示例：`examples/ServerExPlugin/pingpong/`；复制到 `ServerExPlugin/pingpong/` 后重启 Hub，执行 `trust pingpong` 启用。

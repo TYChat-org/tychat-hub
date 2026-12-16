@@ -195,7 +195,7 @@ test('非法 pipeline stage 被拒绝', async () => {
 test('不支持的 runtime.type 被拒绝', async () => {
   const hubDir = makeHubDir();
   const m = tilde('proc');
-  m.runtime = { type: 'process', entry: 'main.js' };
+  m.runtime = { type: 'wasm', entry: 'main.js' };
   writePlugin(hubDir, 'proc', m);
 
   const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: { debug(){}, info(){}, warn(){}, error(){} } });
