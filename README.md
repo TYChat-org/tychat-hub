@@ -29,7 +29,19 @@ node hub.js --port 8418 --invite <邀请码> --name <名称>
 ```
 
 首次启动的访客/邀请码与数据目录见 `docs/server-plugin-kernel.md`；运行数据（SQLite、`files/`）默认位于
-数据目录。管理控制台命令（`plugins`、`trust <id>`、`untrust <id>` 等）见文档。
+数据目录。管理控制台命令见下方「管理控制台」。
+
+## 管理控制台
+
+在 TYChat-backend 拉起服务端后，直接在这个控制台窗口敲命令（不区分大小写；名字与别名等价）：
+
+- `help`：按分组列出全部命令；`help <命令>` 查看单条命令的用法与示例（例：`help ban`）
+- `status` / `online` / `channels` / `stats`：运行状态与在线信息
+- `invite` / `invite new`：查看或重新生成邀请码
+- `kick <名字|ID>` / `ban <IP|名字>` / `unban` / `bans`：用户与封禁管理
+- `msg [#频道] <文本>`：以系统身份发消息
+- `plugins` / `trust <id>` / `untrust <id>`：插件信任管理
+- `stop` / `quit` / `exit`：优雅停止（也可 Ctrl+C）
 
 ### 插件
 

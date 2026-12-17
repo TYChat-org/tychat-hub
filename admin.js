@@ -11,28 +11,160 @@ import readline from 'node:readline';
 
 import { DEFAULT_CHANNEL } from './store.js';
 
-const HELP = `
-可用命令：
+const COMMAND_DOCS = [
+  {
+    group: '信息',
+    name: 'help',
+    aliases: ['?', 'h'],
+    usage: '[命令]',
+    summary: '显示本帮助；help <命令> 查看单条命令的详细说明',
+    example: 'help ban',
+  },
+  {
+    group: '信息',
+    name: 'status',
+    aliases: ['st'],
+    usage: '',
+    summary: '运行状态：在线人数、运行时长、端口、邀请码、数据库',
+  },
+  {
+    group: '信息',
+    name: 'online',
+    aliases: ['users'],
+    usage: '',
+    summary: '列出在线用户（名字、ID、所在频道）',
+  },
+  {
+    group: '信息',
+    name: 'channels',
+    aliases: [],
+    usage: '',
+    summary: '列出频道、成员数与最新消息序号',
+  },
+  {
+    group: '信息',
+    name: 'stats',
+    aliases: [],
+    usage: '',
+    summary: '运行统计：消息总数、用户数、频道数、连接数、运行时长',
+  },
+  {
+    group: '用户与邀请',
+    name: 'invite',
+    aliases: [],
+    usage: '[new]',
+    summary: '显示当前邀请码；invite new 重新生成（只影响新连接）',
+    example: 'invite new',
+  },
+  {
+    group: '用户与邀请',
+    name: 'kick',
+    aliases: [],
+    usage: '<名字|ID>',
+    summary: '断开某个在线用户（支持前缀匹配）',
+    example: 'kick 张三',
+  },
+  {
+    group: '用户与邀请',
+    name: 'ban',
+    aliases: [],
+    usage: '<IP|名字>',
+    summary: '封禁：踢下线并拒绝该 IP 再次连接',
+    example: 'ban 192.168.1.20',
+  },
+  {
+    group: '用户与邀请',
+    name: 'unban',
+    aliases: [],
+    usage: '<IP|名字>',
+    summary: '解除封禁',
+  },
+  {
+    group: '用户与邀请',
+    name: 'bans',
+    aliases: ['banlist'],
+    usage: '',
+    summary: '列出已封禁的 IP',
+  },
+  {
+    group: '消息',
+    name: 'msg',
+    aliases: [],
+    usage: '[#频道] <文本>',
+    summary: '以系统身份发消息；省略频道发到 #general',
+    example: 'msg #general 服务器将在 10 分钟后维护',
+  },
+  {
+    group: '插件',
+    name: 'plugins',
+    aliases: ['plugin'],
+    usage: '',
+    summary: '列出插件及其状态、信任状态',
+  },
+  {
+    group: '插件',
+    name: 'trust',
+    aliases: [],
+    usage: '<插件id>',
+    summary: '确认信任某插件的当前清单（重启后生效）',
+  },
+  {
+    group: '插件',
+    name: 'untrust',
+    aliases: [],
+    usage: '<插件id>',
+    summary: '撤销对某插件的信任',
+  },
+  {
+    group: '其他',
+    name: 'stop',
+    aliases: ['quit', 'exit'],
+    usage: '',
+    summary: '优雅停止服务端（也可以直接按 Ctrl+C）',
+  },
+];
 
-  help / ?              显示这份帮助
-  status / st           运行状态（在线人数、运行时长、端口、邀请码）
-  online / users        列出在线用户
-  channels              列出频道与成员数
-  invite                显示当前邀请码
-  invite new            重新生成邀请码（只影响新连接）
-  kick <名字|ID>        断开某个在线用户（支持前缀匹配）
-  ban <IP|名字>         封禁：踢下线并拒绝该 IP 再次连接
-  unban <IP|名字>       解除封禁
-  bans                  列出已封禁的 IP
-  msg <频道> <文本>     以系统身份发一条消息（频道省略时发到 #general）
-  stats                 运行统计（消息总数、用户数、频道数）
-  plugins               列出插件及其信任状态
-  trust <id>            确认信任某个插件的当前清单（重启后生效）
-  untrust <id>          撤销对某个插件的信任
-  stop / quit           优雅停止服务端
+const GROUP_ORDER = ['信息', '用户与邀请', '消息', '插件', '其他'];
 
-提示：直接按 Ctrl+C 也可以停止服务端。
-`.trim();
+function formatCommandNames(doc) {
+  return [doc.name, ...(doc.aliases || [])].join(' / ');
+}
+
+function buildHelp() {
+  const lines = ['服务端管理命令（不区分大小写；名字 / 别名）', ''];
+  for (const group of GROUP_ORDER) {
+    const docs = COMMAND_DOCS.filter((d) => d.group === group);
+    if (docs.length === 0) continue;
+    lines.push(`【${group}】`);
+    for (const doc of docs) {
+      const usage = doc.usage ? ` ${doc.usage}` : '';
+      lines.push(`  ${formatCommandNames(doc)}${usage}  —  ${doc.summary}`);
+    }
+    lines.push('');
+  }
+  lines.push('提示：help <命令> 查看单条命令详情（例：help ban）；Ctrl+C 也可以停止服务端。');
+  return lines.join('\n');
+}
+
+function findCommandDoc(name) {
+  const key = name.toLowerCase();
+  return COMMAND_DOCS.find((d) => d.name === key || (d.aliases || []).includes(key)) || null;
+}
+
+function buildCommandHelp(name) {
+  const doc = findCommandDoc(name);
+  if (!doc) return `没有这个命令：${name}。输入 help 查看可用命令。`;
+  const usage = `${doc.name}${doc.usage ? ' ' + doc.usage : ''}`;
+  const lines = [
+    `${usage}  —  ${doc.summary}`,
+    `  别名 : ${doc.aliases && doc.aliases.length ? doc.aliases.join(', ') : '无'}`,
+    `  用法 : ${usage}`,
+  ];
+  if (doc.example) lines.push(`  示例 : ${doc.example}`);
+  return lines.join('\n');
+}
+
+const HELP = buildHelp();
 
 /** 毫秒 → “1 小时 23 分” */
 function formatUptime(ms) {
@@ -65,7 +197,7 @@ export function runAdminCommand(hub, line, { onStop, kernel = null } = {}) {
     case 'help':
     case '?':
     case 'h':
-      return HELP;
+      return rest ? buildCommandHelp(rest.split(/\s+/)[0]) : HELP;
 
     case 'status':
     case 'st': {
@@ -115,7 +247,7 @@ export function runAdminCommand(hub, line, { onStop, kernel = null } = {}) {
       if (rest.toLowerCase() === 'set') {
         return '用法：invite new（随机生成）；如需指定固定码，请改 settings/hub.config 后重启。';
       }
-      return `未知参数：${rest}（可用：invite / invite new）`;
+      return `未知参数：${rest}。用法：invite（显示当前邀请码） / invite new（重新生成）`;
     }
 
     case 'kick': {
@@ -209,6 +341,7 @@ export function runAdminCommand(hub, line, { onStop, kernel = null } = {}) {
     case 'untrust': {
       if (!kernel) return '插件内核未接入。';
       if (!rest) return '用法：untrust <插件id>';
+      if (!kernel.has(rest)) return `找不到插件：${rest}`;
       kernel.revokeTrust(rest);
       return `已撤销对 ${rest} 的信任。`;
     }
@@ -223,7 +356,7 @@ export function runAdminCommand(hub, line, { onStop, kernel = null } = {}) {
       return '当前环境不支持通过命令停止，请按 Ctrl+C。';
 
     default:
-      return `未知命令：${cmd}。输入 help 查看可用命令。`;
+      return `未知命令：${cmd}。输入 help 查看可用命令，help <命令> 查看详情。`;
   }
 }
 
@@ -269,6 +402,6 @@ export function startAdminConsole(hub, { onStop, log = console, force = false, k
     if (onStop) onStop();
   });
 
-  log.info('[hub] 管理命令已启用，输入 help 查看');
+  log.info('[hub] 管理命令已启用：输入 help 查看命令列表，help <命令> 看详情');
   return rl;
 }
