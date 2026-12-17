@@ -548,6 +548,9 @@ export class Hub {
     this.#clients.add(client);
     this.#log.info(`[hub] + ${client.id.slice(0, 8)} from ${socket.remoteAddress}`);
 
+    // 契约事件 ConnOpened：通过封禁检查并纳入客户端表后发布（未鉴权；断开时对 ConnClosed）
+    this.#kernel?.publish('ConnOpened', { ip });
+
     socket.on('data', (chunk) => this.#onData(client, chunk));
     socket.on('error', (err) => this.#drop(client, `socket error: ${err.message}`));
     socket.on('end', () => this.#drop(client, 'peer ended'));
@@ -767,6 +770,15 @@ export class Hub {
   }
 
   async #onChatSend(client, env) {
+    // 契约事件 ChatMessageInbound：收到 chat.send（字段校验前）。
+    // 白名单投影：只带协议帧的 id / from / to / body（客户端输入，不是 store 行）。
+    this.#kernel?.publish('ChatMessageInbound', {
+      id: env.id,
+      from: client.userId,
+      to: typeof env.to === 'string' ? env.to : '',
+      body: env.body && typeof env.body === 'object' ? env.body : {},
+    });
+
     const body = env.body ?? {};
     let kind = typeof body.kind === 'string' ? body.kind : 'text';
 
@@ -1112,10 +1124,12 @@ export class Hub {
 
     if (client.userId) {
       this.#log.info(`[hub] - ${client.userId} (${reason})`);
+      this.#kernel?.publish('ConnClosed', { userId: client.userId });
       this.#kernel?.publish('UserLeft', { userId: client.userId });
       this.#broadcastPresence();
     } else {
       this.#log.info(`[hub] - ${client.id.slice(0, 8)} (${reason})`);
+      this.#kernel?.publish('ConnClosed', {});
     }
   }
 }

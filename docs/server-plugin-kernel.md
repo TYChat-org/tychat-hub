@@ -207,8 +207,7 @@ Discovered → Validated → Armed → Starting ──activate()──▶ Active
 **派发规则**：异步投递（`setImmediate` 入队），单回调异常不打断其它订阅者；
 未订阅的主题不派发；插件 `Stopped` 后自动退订。
 
-**S3 实现状态（2026-12-16）**：已由 Hub 发布的事件——`ServerReady`、`ServerStopping`、`UserJoined`、`UserLeft`、`PresenceChanged`、`ChatMessageStored`、`ChatMessageBroadcast`。
-暂未发布：`ConnOpened` / `ConnClosed`、`ChatMessageInbound`（落库前）、`FileUploaded` / `FileDeleted`（文件服务尚未迁成插件）、`PluginError`。
+**实现状态（2026-12-17）**：13 个事件均已发布。`ServerReady`、`ServerStopping`、`UserJoined`、`UserLeft`、`PresenceChanged`、`ChatMessageStored`、`ChatMessageBroadcast` 由 Hub 发布；`ConnOpened`、`ConnClosed`、`ChatMessageInbound` 由 Hub 在连接/消息接入处发布；`FileUploaded`、`FileDeleted` 由内核在 `host.store.addFile` / `host.store.removeFile` 时发布；`PluginError` 由内核在插件/管道/事件回调故障时发布。
 
 ---
 
@@ -290,7 +289,8 @@ host.store.listMemberDetails(channelId)
 host.store.listChannels()
 host.store.listUserChannels(userId)
 host.store.getFile(fileId)
-host.store.addFile(record)  // 需要 StorageWrite 权限
+host.store.addFile(record)     // 需要 StorageWrite 权限；入库后发布 FileUploaded
+host.store.removeFile(fileId)  // 需要 StorageWrite 权限；删除后发布 FileDeleted；返回是否删到一条记录
 
 // ✅ 插件私有配置（ServerExPlugin/.config/<id>.json，原子写）
 host.config.get(key) / set(key, value)   // 需要 ConfigRead / ConfigWrite

@@ -348,7 +348,9 @@ export class Store {
   }
 
   removeFile(id) {
+    if (!this.getFile(id)) return false;
     this.#s.deleteFile.run(id);
+    return true;
   }
 
   // =========================================================================

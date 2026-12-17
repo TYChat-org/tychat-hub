@@ -600,6 +600,7 @@ export class ServerKernel extends EventEmitter {
     'StoreListUserChannels',
     'StoreGetFile',
     'StoreAddFile',
+    'StoreRemoveFile',
     'ConfigGet',
     'ConfigSet',
   ]);
@@ -738,6 +739,7 @@ export class ServerKernel extends EventEmitter {
     StoreListUserChannels: ['store', 'listUserChannels'],
     StoreGetFile: ['store', 'getFile'],
     StoreAddFile: ['store', 'addFile'],
+    StoreRemoveFile: ['store', 'removeFile'],
     ConfigGet: ['config', 'get'],
     ConfigSet: ['config', 'set'],
   });
@@ -1074,7 +1076,25 @@ export class ServerKernel extends EventEmitter {
         addFile: (record) => {
           assertAlive('host.store.addFile');
           requirePerm('StorageWrite', 'host.store.addFile');
-          return requireStore('host.store.addFile').addFile(record);
+          const file = requireStore('host.store.addFile').addFile(record);
+          // 契约事件 FileUploaded：文件入库后发布（白名单投影）
+          if (file) {
+            this.#bus.publish('FileUploaded', {
+              id: file.id,
+              name: file.name,
+              size: file.size,
+              sha256: file.sha256 ?? '',
+            });
+          }
+          return file;
+        },
+        removeFile: (fileId) => {
+          assertAlive('host.store.removeFile');
+          requirePerm('StorageWrite', 'host.store.removeFile');
+          const removed = requireStore('host.store.removeFile').removeFile(fileId);
+          // 契约事件 FileDeleted：文件记录删除后发布
+          if (removed) this.#bus.publish('FileDeleted', { id: fileId });
+          return removed;
         },
       },
 

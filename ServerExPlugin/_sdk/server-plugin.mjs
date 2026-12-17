@@ -112,6 +112,7 @@ export function definePlugin(impl = {}) {
       listUserChannels: (userId) => callHost('StoreListUserChannels', [userId]),
       getFile: (fileId) => callHost('StoreGetFile', [fileId]),
       addFile: (record) => callHost('StoreAddFile', [record]),
+      removeFile: (fileId) => callHost('StoreRemoveFile', [fileId]),
     },
 
     config: {
