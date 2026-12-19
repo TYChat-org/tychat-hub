@@ -14,7 +14,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { MSG, SYNC_BATCH_LIMIT, SYNC_BATCH_MAX } from './constants.js';
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 const DEFAULT_CHANNEL = '#general';
 
 const DDL = `
@@ -53,7 +53,8 @@ CREATE TABLE IF NOT EXISTS messages (
   ts       INTEGER NOT NULL,
   kind     TEXT    NOT NULL,
   body     TEXT    NOT NULL,
-  reply_to TEXT
+  reply_to TEXT,
+  via      TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_channel_seq ON messages(channel, seq);
@@ -256,21 +257,23 @@ export class Store {
    * 追加一条消息。同 id 重复调用是幂等的。
    *
    * @param {{id:string, channel:string, sender:string, ts:number,
-   *          kind:string, body:object|string, replyTo?:string|null}} m
+   *          kind:string, body:object|string, replyTo?:string|null,
+   *          via?:string|null}} m
    * @returns {{seq:number, duplicate:boolean, message:object}}
    */
-  appendMessage({ id, channel, sender, ts, kind, body, replyTo = null }) {
+  appendMessage({ id, channel, sender, ts, kind, body, replyTo = null, via = null }) {
     const existing = this.getMessage(id);
     if (existing) {
       return { seq: existing.seq, duplicate: true, message: this.#toEnvelope(existing) };
     }
 
     const bodyText = typeof body === 'string' ? body : JSON.stringify(body ?? {});
+    const viaText = typeof via === 'string' && via ? via : null;
 
     this.#db.exec('BEGIN IMMEDIATE');
     try {
       const seq = Number(this.#s.insertSeq.run().lastInsertRowid);
-      this.#s.insertMessage.run(id, channel, sender, seq, ts, kind, bodyText, replyTo);
+      this.#s.insertMessage.run(id, channel, sender, seq, ts, kind, bodyText, replyTo, viaText);
       this.#db.exec('COMMIT');
       return { seq, duplicate: false, message: this.#toEnvelope(this.getMessage(id)) };
     } catch (err) {
@@ -381,6 +384,7 @@ export class Store {
       to: row.channel,
       body,
       ...(row.reply_to ? { reply_to: row.reply_to } : {}),
+      ...(row.via ? { via: row.via } : {}),
     };
   }
 
@@ -393,20 +397,26 @@ export class Store {
     try {
       if (version < 1) {
         this.#db.exec(DDL);
-      } else if (version < 2) {
-        // 老库升级：只补 files 表
-        this.#db.exec(`
-          CREATE TABLE IF NOT EXISTS files (
-            id         TEXT    PRIMARY KEY,
-            name       TEXT    NOT NULL,
-            size       INTEGER NOT NULL,
-            mime       TEXT,
-            sha256     TEXT,
-            owner      TEXT    NOT NULL,
-            created_at INTEGER NOT NULL
-          );
-          CREATE INDEX IF NOT EXISTS idx_files_owner ON files(owner);
-        `);
+      } else {
+        if (version < 2) {
+          // 老库升级：补 files 表
+          this.#db.exec(`
+            CREATE TABLE IF NOT EXISTS files (
+              id         TEXT    PRIMARY KEY,
+              name       TEXT    NOT NULL,
+              size       INTEGER NOT NULL,
+              mime       TEXT,
+              sha256     TEXT,
+              owner      TEXT    NOT NULL,
+              created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_files_owner ON files(owner);
+          `);
+        }
+        if (version < 3) {
+          // v3：消息加 via（插件代发标记）
+          this.#db.exec('ALTER TABLE messages ADD COLUMN via TEXT');
+        }
       }
       this.#db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       this.#db.exec('COMMIT');
@@ -454,8 +464,8 @@ export class Store {
 
       insertSeq: db.prepare('INSERT INTO seqs DEFAULT VALUES'),
       insertMessage: db.prepare(`
-        INSERT INTO messages(id, channel, sender, seq, ts, kind, body, reply_to)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO messages(id, channel, sender, seq, ts, kind, body, reply_to, via)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `),
       getMessage: db.prepare('SELECT * FROM messages WHERE id = ?'),
       messagesAfter: db.prepare(`

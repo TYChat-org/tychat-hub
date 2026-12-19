@@ -762,7 +762,7 @@ export class Hub {
   #projectMessage(env) {
     /** @type {Record<string, any>} */
     const out = {};
-    for (const key of ['id', 'type', 'ts', 'seq', 'from', 'to', 'reply_to']) {
+    for (const key of ['id', 'type', 'ts', 'seq', 'from', 'to', 'reply_to', 'via']) {
       if (env[key] !== undefined) out[key] = env[key];
     }
     if (env.body && typeof env.body === 'object') out.body = env.body;
@@ -778,6 +778,17 @@ export class Hub {
       to: typeof env.to === 'string' ? env.to : '',
       body: env.body && typeof env.body === 'object' ? env.body : {},
     });
+
+    // via：插件代发标记（可选）。Hub 只校验格式并落库/广播；
+    // 真实性由客户端内核保证（ChatSendAsUser 强制填 manifest.id，忽略插件入参）。
+    let via = null;
+    if (env.via !== undefined) {
+      if (typeof env.via !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(env.via)) {
+        this.#sendError(client, ERR.BAD_FRAME, 'via 非法（仅允许 1–64 个字母数字 . _ -）', env.id);
+        return;
+      }
+      via = env.via;
+    }
 
     const body = env.body ?? {};
     let kind = typeof body.kind === 'string' ? body.kind : 'text';
@@ -900,6 +911,7 @@ export class Hub {
         kind,
         body: storedBody,
         replyTo: typeof body.reply_to === 'string' ? body.reply_to : null,
+        via,
       });
     } catch (err) {
       this.#log.error('[hub] 写入消息失败', err);

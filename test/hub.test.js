@@ -218,6 +218,33 @@ test('群聊消息扇出给频道成员', async () => {
   }
 });
 
+test('代发 via 跨端回显，非法 via 被拒', async () => {
+  const ctx = await startHub();
+  const a = new TestClient(ctx.hub.port);
+  const b = new TestClient(ctx.hub.port);
+  try {
+    await a.login('甲', INVITE);
+    await b.login('乙', INVITE);
+
+    a.sendEnv({ type: 'chat.send', to: DEFAULT_CHANNEL, via: 'hub', body: { kind: 'text', text: '代发' } });
+    const ack = await a.waitFor('chat.ack');
+    const recvA = await a.waitFor('chat.recv');
+    const recvB = await b.waitFor('chat.recv');
+    assert.equal(ack.body.seq, 1);
+    assert.equal(recvA.via, 'hub');
+    assert.equal(recvB.via, 'hub');
+    assert.equal(recvB.body.text, '代发');
+
+    a.sendEnv({ type: 'chat.send', to: DEFAULT_CHANNEL, via: 'bad via!', body: { kind: 'text', text: 'x' } });
+    const err = await a.waitFor('error');
+    assert.ok(err && err.body && typeof err.body.code === 'number', '非法 via 应返回错误帧');
+  } finally {
+    a.destroy();
+    b.destroy();
+    await stop(ctx);
+  }
+});
+
 test('私聊消息只投递给双方', async () => {
   const ctx = await startHub();
   const a = new TestClient(ctx.hub.port);

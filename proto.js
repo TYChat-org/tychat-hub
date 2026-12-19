@@ -59,6 +59,7 @@ export function makeEnvelope({
   ts = Date.now(),
   id = uuidv7(),
   replyTo = null,
+  via = '',
 } = {}) {
   return {
     id,
@@ -69,6 +70,7 @@ export function makeEnvelope({
     to,
     body,
     ...(replyTo ? { reply_to: replyTo } : {}),
+    ...(via ? { via } : {}),
   };
 }
 
@@ -113,6 +115,10 @@ export function validateEnvelope(obj) {
   }
   if (!isPlainObject(body)) {
     return { ok: false, code: ERR.BAD_FRAME, message: 'body must be an object' };
+  }
+  const via = /** @type {any} */ (obj).via;
+  if (via !== undefined && typeof via !== 'string') {
+    return { ok: false, code: ERR.BAD_FRAME, message: 'via must be a string' };
   }
 
   return { ok: true };

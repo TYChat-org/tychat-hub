@@ -339,3 +339,31 @@ test('文件库重启后 seq 继续递增，不重置', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('appendMessage 保存 via 并在信封中回显', () => {
+  const s = fresh();
+  const r = s.appendMessage({
+    id: 'm_via_1',
+    channel: DEFAULT_CHANNEL,
+    sender: 'u_alice',
+    ts: 1_700_000_000_001,
+    kind: 'text',
+    body: { kind: 'text', text: '代发' },
+    via: 'hub',
+  });
+  assert.equal(r.message.via, 'hub');
+  const page = s.messagesAfter(DEFAULT_CHANNEL, 0, 10);
+  assert.equal(page.msgs[0].via, 'hub');
+
+  const plain = s.appendMessage({
+    id: 'm_via_2',
+    channel: DEFAULT_CHANNEL,
+    sender: 'u_alice',
+    ts: 1_700_000_000_002,
+    kind: 'text',
+    body: { kind: 'text', text: '普通' },
+  });
+  assert.equal(plain.message.via, undefined);
+  assert.ok(!('via' in plain.message));
+  s.close();
+});
