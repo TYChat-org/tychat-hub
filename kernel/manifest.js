@@ -187,6 +187,7 @@ export function validateManifest(raw, pluginDir) {
   // ---- contributes ----
   const capabilities = [];
   const pipelines = [];
+  const configFields = [];
   if (raw.contributes !== undefined) {
     if (!raw.contributes || typeof raw.contributes !== 'object' || Array.isArray(raw.contributes)) {
       errors.push('contributes 必须是对象');
@@ -220,6 +221,53 @@ export function validateManifest(raw, pluginDir) {
           }
         }
       }
+
+      // contributes.configuration（配置 schema：类型/枚举校验 + 默认值 + 模板）
+      if (c.configuration !== undefined) {
+        const cfg = c.configuration;
+        if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+          errors.push('contributes.configuration 必须是对象');
+        } else if (cfg.fields !== undefined) {
+          if (!Array.isArray(cfg.fields)) {
+            errors.push('contributes.configuration.fields 必须是数组');
+          } else {
+            const seenKeys = new Set();
+            for (const f of cfg.fields) {
+              if (!f || typeof f !== 'object' || Array.isArray(f)) {
+                warnings.push('configuration.fields 项必须是对象（已忽略）');
+                continue;
+              }
+              const key = typeof f.key === 'string' ? f.key.trim() : '';
+              if (!/^[A-Za-z0-9._:-]{1,128}$/.test(key)) {
+                warnings.push(`configuration 字段 key 非法（已忽略）：${String(f.key)}`);
+                continue;
+              }
+              if (seenKeys.has(key)) {
+                warnings.push(`configuration 字段 key 重复（已忽略）：${key}`);
+                continue;
+              }
+              let type = typeof f.type === 'string' ? f.type.toLowerCase() : 'string';
+              if (!['string', 'text', 'int', 'bool', 'enum'].includes(type)) type = 'string';
+              let options = [];
+              if (Array.isArray(f.options)) {
+                options = f.options.filter((o) => typeof o === 'string');
+              }
+              if (type === 'enum' && options.length === 0) type = 'string';
+              seenKeys.add(key);
+              configFields.push({
+                key,
+                type,
+                title: typeof f.title === 'string' && f.title.trim() ? f.title.trim().slice(0, 120) : key,
+                description: typeof f.description === 'string' ? f.description.slice(0, 500) : '',
+                secret: f.secret === true,
+                options,
+                hasDefault: Object.prototype.hasOwnProperty.call(f, 'default'),
+                default: f.default,
+              });
+            }
+          }
+        }
+      }
     }
   }
 
@@ -235,6 +283,7 @@ export function validateManifest(raw, pluginDir) {
     permissions,
     subscriptions,
     contributes: { capabilities, pipelines },
+    configFields,
     dir: resolve(pluginDir),
   };
 

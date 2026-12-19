@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import http from 'node:http';
 
@@ -434,4 +434,81 @@ test('host.http.route 注册路由与 token 鉴权（401/200/404）；缺 NetLis
   await kernel.closeHttp();
   delete globalThis.__xprsWeb;
   delete globalThis.__xprsNoRoute;
+});
+
+test('contributes.configuration：默认值/类型校验/模板/落盘；非法与重复字段忽略', async () => {
+  const hubDir = makeHubDir();
+  const m = manifest('cfg', ['ConfigRead', 'ConfigWrite']);
+  m.contributes = {
+    configuration: {
+      fields: [
+        { key: 'mode', type: 'enum', options: ['fast', 'safe'], default: 'fast' },
+        { key: 'limit', type: 'int', default: 10 },
+        { key: 'enabled', type: 'bool', default: true },
+        { key: 'apiKey', type: 'string', secret: true },
+        { key: 'dup', type: 'hash' },
+        { key: 'bad key!', type: 'string' },
+        { key: 'mode', type: 'string' },
+      ],
+    },
+  };
+  writePlugin(hubDir, 'cfg', m, `
+    export function activate(host) {
+      const out = {};
+      out.modeDefault = host.config.get('mode');
+      try { host.config.set('mode', 'slow'); out.badMode = 'no-error'; } catch (e) { out.badMode = e.message; }
+      host.config.set('mode', 'safe');
+      out.modeAfterSet = host.config.get('mode');
+      out.limitDefault = host.config.get('limit');
+      try { host.config.set('limit', 'x'); out.badInt = 'no-error'; } catch (e) { out.badInt = e.message; }
+      host.config.set('limit', 5);
+      out.limitAfterSet = host.config.get('limit');
+      try { host.config.set('enabled', 'yes'); out.badBool = 'no-error'; } catch (e) { out.badBool = e.message; }
+      host.config.set('enabled', true);
+      out.boolAfterSet = host.config.get('enabled');
+      try { host.config.set('apiKey', 123); out.badSecret = 'no-error'; } catch (e) { out.badSecret = e.message; }
+      host.config.set('apiKey', 'sk-123');
+      out.secretAfterSet = host.config.get('apiKey');
+      try { host.config.set('dup', 1); out.badDup = 'no-error'; } catch (e) { out.badDup = e.message; }
+      host.config.set('dup', 'ok');
+      out.dupAfterSet = host.config.get('dup');
+      host.config.set('otherFree', 123);
+      out.free = host.config.get('otherFree');
+      out.template = host.config.template();
+      globalThis.__xprsCfg = out;
+    }
+  `);
+
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: silent });
+  await kernel.scan();
+  assert.equal(await kernel.activate('cfg'), true);
+
+  const o = globalThis.__xprsCfg;
+  assert.equal(o.modeDefault, 'fast');
+  assert.match(o.badMode, /mode/);
+  assert.match(o.badMode, /fast/);
+  assert.match(o.badMode, /safe/);
+  assert.equal(o.modeAfterSet, 'safe');
+  assert.equal(o.limitDefault, 10);
+  assert.match(o.badInt, /limit/);
+  assert.match(o.badInt, /整数/);
+  assert.equal(o.limitAfterSet, 5);
+  assert.match(o.badBool, /布尔/);
+  assert.equal(o.boolAfterSet, true);
+  assert.match(o.badSecret, /字符串/);
+  assert.equal(o.secretAfterSet, 'sk-123');
+  assert.match(o.badDup, /字符串/);
+  assert.equal(o.dupAfterSet, 'ok');
+  assert.equal(o.free, 123);
+  assert.deepEqual(o.template, { mode: 'fast', limit: 10, enabled: true, apiKey: '', dup: '' });
+
+  const saved = JSON.parse(
+    readFileSync(join(hubDir, 'ServerExPlugin', '.config', 'cfg.json'), 'utf8'),
+  );
+  assert.equal(saved.mode, 'safe');
+  assert.equal(saved.limit, 5);
+  assert.equal(saved.enabled, true);
+  assert.equal(saved.apiKey, 'sk-123');
+  assert.equal(saved.otherFree, 123);
+  delete globalThis.__xprsCfg;
 });

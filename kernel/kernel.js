@@ -637,6 +637,7 @@ export class ServerKernel extends EventEmitter {
     'StoreRemoveFile',
     'ConfigGet',
     'ConfigSet',
+    'ConfigTemplate',
     'SendTo',
     'Broadcast',
     'StoreAppendMessage',
@@ -782,6 +783,7 @@ export class ServerKernel extends EventEmitter {
     StoreRemoveFile: ['store', 'removeFile'],
     ConfigGet: ['config', 'get'],
     ConfigSet: ['config', 'set'],
+    ConfigTemplate: ['config', 'template'],
     SendTo: ['sendTo'],
     Broadcast: ['broadcast'],
     StoreAppendMessage: ['store', 'appendMessage'],
@@ -968,6 +970,7 @@ export class ServerKernel extends EventEmitter {
 
     const hub = this.#hub;
     const store = this.#store;
+    const configFields = Array.isArray(entry.manifest.configFields) ? entry.manifest.configFields : [];
     const haystack = entry.manifest.permissions;
 
     /** 权限强制：v1 只在 HostApi 调用处强制，不阻止直接 require 原生模块 */
@@ -1296,14 +1299,47 @@ export class ServerKernel extends EventEmitter {
           assertAlive('host.config.get');
           requirePerm('ConfigRead', 'host.config.get');
           const cfg = this.#loadConfig(id);
-          return Object.prototype.hasOwnProperty.call(cfg, key) ? cfg[key] : undefined;
+          if (Object.prototype.hasOwnProperty.call(cfg, key)) return cfg[key];
+          const f = configFields.find((x) => x.key === key);
+          return f && f.hasDefault ? f.default : undefined;
         },
         set: (key, value) => {
           assertAlive('host.config.set');
           requirePerm('ConfigWrite', 'host.config.set');
+          const f = configFields.find((x) => x.key === key);
+          if (f) {
+            if (f.type === 'string' || f.type === 'text') {
+              if (typeof value !== 'string') throw new Error(`config.set: 字段 ${key} 需要字符串`);
+            } else if (f.type === 'int') {
+              if (!Number.isSafeInteger(value)) throw new Error(`config.set: 字段 ${key} 需要整数`);
+            } else if (f.type === 'bool') {
+              if (typeof value !== 'boolean') throw new Error(`config.set: 字段 ${key} 需要布尔值`);
+            } else if (f.type === 'enum') {
+              if (typeof value !== 'string' || !f.options.includes(value)) {
+                throw new Error(`config.set: 字段 ${key} 必须是 ${f.options.join(' / ')} 之一`);
+              }
+            }
+          }
           const cfg = this.#loadConfig(id);
           cfg[key] = value;
           this.#saveConfig(id, cfg);
+        },
+        /**
+         * 按清单 contributes.configuration 生成配置模板：
+         * 有 default 用 default，否则 string/text -> ''、int -> 0、bool -> false、enum -> 首个选项。
+         */
+        template: () => {
+          assertAlive('host.config.template');
+          requirePerm('ConfigRead', 'host.config.template');
+          const out = {};
+          for (const f of configFields) {
+            if (f.hasDefault) out[f.key] = f.default;
+            else if (f.type === 'int') out[f.key] = 0;
+            else if (f.type === 'bool') out[f.key] = false;
+            else if (f.type === 'enum') out[f.key] = f.options[0] ?? '';
+            else out[f.key] = '';
+          }
+          return out;
         },
       },
     };

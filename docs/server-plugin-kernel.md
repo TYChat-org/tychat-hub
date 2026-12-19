@@ -142,6 +142,7 @@ ExPlugin/hub/                       ← Hub 插件安装目录
 | `subscriptions` | 否 | 事件主题数组，未知名忽略 |
 | `contributes.capabilities` | 否 | 能力名数组 |
 | `contributes.pipelines` | 否 | `{stage, priority}`，stage ∈ `Inbound` / `Outbound` |
+| `contributes.configuration` | 否 | 配置 schema：`{ fields: [{ key, type, title?, description?, options?, default?, secret? }] }`；`type` ∈ `string`/`text`/`int`/`bool`/`enum`；key 规则 `[A-Za-z0-9._:-]{1,128}`；非法/重复字段告警并忽略（与客户端 `contributes.configuration` 同约定） |
 
 ---
 
@@ -293,7 +294,8 @@ host.store.addFile(record)     // 需要 StorageWrite 权限；入库后发布 F
 host.store.removeFile(fileId)  // 需要 StorageWrite 权限；删除后发布 FileDeleted；返回是否删到一条记录
 
 // ✅ 插件私有配置（ServerExPlugin/.config/<id>.json，原子写）
-host.config.get(key) / set(key, value)   // 需要 ConfigRead / ConfigWrite
+host.config.get(key) / set(key, value)   // 需要 ConfigRead / ConfigWrite；按清单 contributes.configuration 校验类型/枚举；未设置且声明 default 时 get 返回默认值
+host.config.template()                    // 需要 ConfigRead；按 schema 生成配置模板（default 优先，否则 string->'' / int->0 / bool->false / enum->首个选项）
 
 // 生命周期：用事件 ServerReady / ServerStopping 替代 onReady/onShutdown（不单独提供）
 // ✅ P0 补齐（2026-12-19）

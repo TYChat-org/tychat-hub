@@ -118,6 +118,7 @@ export function definePlugin(impl = {}) {
     config: {
       get: (key) => callHost('ConfigGet', [key]),
       set: (key, value) => callHost('ConfigSet', [key, value]),
+      template: () => callHost('ConfigTemplate', []),
     },
   };
 
