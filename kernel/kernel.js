@@ -12,9 +12,13 @@
  */
 
 import { EventEmitter } from 'node:events';
+import { randomBytes, randomUUID } from 'node:crypto';
+import http from 'node:http';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+
+import { MSG } from '../constants.js';
 
 import { ServerEventBus } from './event-bus.js';
 import { ServerPipeline } from './pipeline.js';
@@ -24,6 +28,29 @@ import { parseManifestFile, SERVER_API_VERSION } from './manifest.js';
 import { ProcessHost } from './process-host.js';
 
 export const PLUGIN_DIR_NAME = 'ServerExPlugin';
+
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+/** 校验并规范化 host.sendTo / host.broadcast 的信封（服务端插件 → 客户端的出站帧） */
+function normalizeOutboundEnvelope(env, defaults) {
+  if (!isPlainObject(env)) throw new Error('env 必须是对象');
+  const type = typeof env.type === 'string' && env.type ? env.type : MSG.CHAT_RECV;
+  if (!Object.values(MSG).includes(type)) throw new Error(`不支持的 env.type：${type}`);
+  const out = {
+    id: typeof env.id === 'string' && env.id ? env.id : `s_${randomUUID()}`,
+    type,
+    ts: Number.isSafeInteger(env.ts) && env.ts > 0 ? env.ts : Date.now(),
+    seq: Number.isSafeInteger(env.seq) && env.seq >= 0 ? env.seq : 0,
+    from: typeof env.from === 'string' ? env.from : defaults.from,
+    to: typeof env.to === 'string' ? env.to : defaults.to,
+    body: isPlainObject(env.body) ? env.body : {},
+  };
+  if (typeof env.reply_to === 'string' && env.reply_to) out.reply_to = env.reply_to;
+  if (typeof env.via === 'string' && env.via) out.via = env.via;
+  return out;
+}
 
 /**
  * HostApi 越权错误。
@@ -114,6 +141,13 @@ export class ServerKernel extends EventEmitter {
   #dataDir = null;
   /** 越权审计（环形，最多 AUDIT_MAX 条） @type {{ts:number, pluginId:string, action:string, permission:string}[]} */
   #audit = [];
+
+  // ---- 宿主 HTTP 服务（host.http；首次 route/ready 时懒启动，仅 127.0.0.1 随机端口）----
+  #httpServer = null;
+  #httpPort = 0;
+  #httpReady = null;
+  #httpToken = randomBytes(24).toString('hex');
+  #httpRoutes = new Map();
 
   static AUDIT_MAX = 200;
 
@@ -603,6 +637,12 @@ export class ServerKernel extends EventEmitter {
     'StoreRemoveFile',
     'ConfigGet',
     'ConfigSet',
+    'SendTo',
+    'Broadcast',
+    'StoreAppendMessage',
+    'StoreEnsureTable',
+    'HttpPort',
+    'HttpToken',
   ]);
 
   /**
@@ -742,6 +782,12 @@ export class ServerKernel extends EventEmitter {
     StoreRemoveFile: ['store', 'removeFile'],
     ConfigGet: ['config', 'get'],
     ConfigSet: ['config', 'set'],
+    SendTo: ['sendTo'],
+    Broadcast: ['broadcast'],
+    StoreAppendMessage: ['store', 'appendMessage'],
+    StoreEnsureTable: ['store', 'ensureTable'],
+    HttpPort: ['http', 'port'],
+    HttpToken: ['http', 'token'],
   });
 
   #dispatchHostCall(entry, host, method, args) {
@@ -750,6 +796,10 @@ export class ServerKernel extends EventEmitter {
     }
     const path = ServerKernel.PROCESS_HOST_DISPATCH[method];
     if (!path) throw new Error(`HostApi 方法不存在：${method}`);
+    // http.port / http.token 是属性（getter），不是函数：直接返回值
+    if (path[0] === 'http' && (path[1] === 'port' || path[1] === 'token')) {
+      return host.http[path[1]];
+    }
     let target = host;
     for (let i = 0; i < path.length - 1; i++) target = target?.[path[i]];
     const fn = target?.[path[path.length - 1]];
@@ -908,6 +958,7 @@ export class ServerKernel extends EventEmitter {
    * @param {{manifest: object}} entry
    */
   #createHost(entry) {
+    const self = this;
     const { id, name, version } = entry.manifest;
     const prefix = `[plugin:${id}]`;
     const log = (level, msg) => {
@@ -1034,6 +1085,71 @@ export class ServerKernel extends EventEmitter {
       },
 
       /**
+       * 定向发送给某个用户的所有已认证连接。需要 `chat.send`。
+       * @returns {number} 送达的连接数
+       */
+      sendTo: (userId, env) => {
+        assertAlive('host.sendTo');
+        requirePerm('ChatSend', 'host.sendTo');
+        if (!hub || typeof hub.sendToUser !== 'function') {
+          throw new Error('host.sendTo 不可用：内核未接入 Hub');
+        }
+        if (typeof userId !== 'string' || !userId) throw new Error('host.sendTo: 缺 userId');
+        const out = normalizeOutboundEnvelope(env, { from: 'server', to: userId });
+        return hub.sendToUser(userId, out);
+      },
+
+      /**
+       * 广播给所有已认证连接。需要 `chat.send`。
+       * @returns {number} 送达的连接数
+       */
+      broadcast: (env) => {
+        assertAlive('host.broadcast');
+        requirePerm('ChatSend', 'host.broadcast');
+        if (!hub || typeof hub.broadcast !== 'function') {
+          throw new Error('host.broadcast 不可用：内核未接入 Hub');
+        }
+        const out = normalizeOutboundEnvelope(env, { from: 'server', to: '' });
+        return hub.broadcast(out);
+      },
+
+      /**
+       * 宿主 HTTP 服务：进程内插件可注册路由（handler(req, res)，Node 原生 req/res）。
+       * - 路由需要 `net.listen` 权限；仅监听 127.0.0.1 的随机空闲端口（懒启动）。
+       * - 所有路由统一鉴权：请求头 `x-xpr-token: <token>` 或 `Authorization: Bearer <token>`。
+       * - 进程外插件不能用 route（handler 是函数，不能跨进程）；需要 HTTP 请自行 NetListen。
+       */
+      http: {
+        get port() {
+          return self.#httpPort;
+        },
+        get token() {
+          return self.#httpToken;
+        },
+        /** 启动（若尚未启动）并返回 Promise<端口> */
+        ready: () => self.#ensureHttpServer(),
+        route: (method, path, handler) => {
+          assertAlive('host.http.route');
+          requirePerm('NetListen', 'host.http.route');
+          if (typeof handler !== 'function') {
+            throw new Error('host.http.route: handler 必须是函数（进程外插件请自行 NetListen）');
+          }
+          const m = typeof method === 'string' ? method.toUpperCase() : '';
+          if (!['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD'].includes(m)) {
+            throw new Error(`host.http.route: 不支持的 method：${String(method)}`);
+          }
+          if (typeof path !== 'string' || !path.startsWith('/') || path.includes('?') || path.includes('..')) {
+            throw new Error('host.http.route: path 必须以 / 开头且不含 ? / ..');
+          }
+          const key = `${m} ${path}`;
+          if (self.#httpRoutes.has(key)) throw new Error(`host.http.route: 路由已存在：${key}`);
+          self.#httpRoutes.set(key, handler);
+          self.#ensureHttpServer();
+          return true;
+        },
+      },
+
+      /**
        * 受限 Store 访问：只暴露语义化查询，**不暴露 DatabaseSync**。
        * 需要 `storage.read` 权限。
        */
@@ -1096,6 +1212,79 @@ export class ServerKernel extends EventEmitter {
           if (removed) this.#bus.publish('FileDeleted', { id: fileId });
           return removed;
         },
+        /**
+         * 按协议落库一条消息（不自动广播）。需要 `storage.write`。
+         * record: { id?, channel, text? | body?, sender?, kind?, ts?, replyTo?, via? }
+         * 未给 sender 时用 `plugin:<id>`；未给 id 时生成 `s_` 前缀。
+         */
+        appendMessage: (record) => {
+          assertAlive('host.store.appendMessage');
+          requirePerm('StorageWrite', 'host.store.appendMessage');
+          const s = requireStore('host.store.appendMessage');
+          if (!isPlainObject(record)) throw new Error('host.store.appendMessage: record 必须是对象');
+          const channel = typeof record.channel === 'string' ? record.channel : '';
+          if (!channel) throw new Error('host.store.appendMessage: 缺 channel');
+          if (!s.getChannel(channel)) throw new Error(`host.store.appendMessage: 频道不存在：${channel}`);
+          let body = record.body;
+          if (body === undefined) {
+            const text = typeof record.text === 'string' ? record.text : '';
+            if (!text) throw new Error('host.store.appendMessage: 缺 body 或 text');
+            body = { kind: 'text', text };
+          } else if (!isPlainObject(body)) {
+            throw new Error('host.store.appendMessage: body 必须是对象');
+          }
+          if (JSON.stringify(body).length > 65536) {
+            throw new Error('host.store.appendMessage: body 过大（>64 KiB）');
+          }
+          const kind = typeof record.kind === 'string' && record.kind
+            ? record.kind
+            : (typeof body.kind === 'string' && body.kind ? body.kind : 'text');
+          const sender = typeof record.sender === 'string' && record.sender
+            ? record.sender
+            : `plugin:${id}`;
+          const ts = Number.isSafeInteger(record.ts) && record.ts > 0 ? record.ts : Date.now();
+          const idValue = typeof record.id === 'string' && record.id ? record.id : `s_${randomUUID()}`;
+          const via = typeof record.via === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(record.via)
+            ? record.via
+            : null;
+          const replyTo = typeof record.replyTo === 'string'
+            ? record.replyTo
+            : (typeof record.reply_to === 'string' ? record.reply_to : null);
+          return s.appendMessage({ id: idValue, channel, sender, ts, kind, body, replyTo, via });
+        },
+        /**
+         * 受限建表：仅允许 `plugin_` 前缀的表名与 TEXT/INTEGER/REAL/BLOB 列定义。
+         * 需要 `storage.write`。列定义：[{ name, type }]（最多 32 列，名字唯一）。
+         */
+        ensureTable: (name, columns) => {
+          assertAlive('host.store.ensureTable');
+          requirePerm('StorageWrite', 'host.store.ensureTable');
+          const s = requireStore('host.store.ensureTable');
+          if (typeof name !== 'string' || !/^plugin_[a-z][a-z0-9_]{0,48}$/.test(name)) {
+            throw new Error('host.store.ensureTable: 表名必须以 plugin_ 开头（小写字母/数字/下划线，≤54 字符）');
+          }
+          if (!Array.isArray(columns) || columns.length === 0 || columns.length > 32) {
+            throw new Error('host.store.ensureTable: columns 必须是非空数组（最多 32 列）');
+          }
+          const types = new Set(['TEXT', 'INTEGER', 'REAL', 'BLOB']);
+          const seen = new Set();
+          const defs = columns.map((c) => {
+            if (!isPlainObject(c)) throw new Error('host.store.ensureTable: 列定义非法');
+            const n = c.name;
+            const t = typeof c.type === 'string' ? c.type.toUpperCase() : '';
+            if (typeof n !== 'string' || !/^[a-z][a-z0-9_]{0,32}$/.test(n)) {
+              throw new Error(`host.store.ensureTable: 列名非法：${String(n)}`);
+            }
+            if (!types.has(t)) {
+              throw new Error(`host.store.ensureTable: 列类型只允许 TEXT/INTEGER/REAL/BLOB：${String(c.type)}`);
+            }
+            if (seen.has(n)) throw new Error(`host.store.ensureTable: 列名重复：${n}`);
+            seen.add(n);
+            return `"${n}" ${t}`;
+          });
+          s.ensureTable(name, defs.join(', '));
+          return true;
+        },
       },
 
       /**
@@ -1145,5 +1334,83 @@ export class ServerKernel extends EventEmitter {
     const tmp = `${file}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(obj, null, 2));
     renameSync(tmp, file);
+  }
+
+  // -------------------------------------------------------------------------
+  // 宿主 HTTP 服务（host.http）
+  // -------------------------------------------------------------------------
+
+  /** 懒启动宿主 HTTP 服务：仅监听 127.0.0.1 的随机空闲端口；@returns {Promise<number>} */
+  #ensureHttpServer() {
+    if (this.#httpReady) return this.#httpReady;
+    const srv = http.createServer((req, res) => this.#handleHttp(req, res));
+    srv.unref(); // 不因 HTTP 服务阻止进程退出（测试/收尾）
+    this.#httpServer = srv;
+    this.#httpReady = new Promise((resolve, reject) => {
+      const onError = (err) => {
+        this.#httpReady = null;
+        this.#httpServer = null;
+        try {
+          srv.close();
+        } catch {
+          /* ignore */
+        }
+        reject(err);
+      };
+      srv.once('error', onError);
+      srv.listen(0, '127.0.0.1', () => {
+        srv.removeListener('error', onError);
+        this.#httpPort = srv.address()?.port ?? 0;
+        resolve(this.#httpPort);
+      });
+    });
+    return this.#httpReady;
+  }
+
+  /** 处理插件注册的 HTTP 路由：精确路径 + 统一 token 鉴权 */
+  #handleHttp(req, res) {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const key = `${String(req.method ?? 'GET').toUpperCase()} ${url.pathname}`;
+    const handler = this.#httpRoutes.get(key);
+    if (!handler) {
+      res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'not_found' }));
+      return;
+    }
+    const auth = req.headers?.authorization;
+    const tokenOk = req.headers?.['x-xpr-token'] === this.#httpToken
+      || (typeof auth === 'string' && auth === `Bearer ${this.#httpToken}`);
+    if (!tokenOk) {
+      res.writeHead(401, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'unauthorized' }));
+      return;
+    }
+    try {
+      const out = handler(req, res);
+      if (out && typeof out.catch === 'function') {
+        out.catch(() => {
+          if (!res.headersSent) {
+            res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+          }
+          if (!res.writableEnded) res.end(JSON.stringify({ error: 'handler_error' }));
+        });
+      }
+    } catch (err) {
+      this.#logger.error(`[xprs] HTTP 路由处理异常：${err?.message ?? err}`);
+      if (!res.headersSent) {
+        res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+      }
+      if (!res.writableEnded) res.end(JSON.stringify({ error: 'handler_error' }));
+    }
+  }
+
+  /** 关闭宿主 HTTP 服务（测试/收尾用） */
+  async closeHttp() {
+    if (!this.#httpServer) return;
+    const srv = this.#httpServer;
+    this.#httpServer = null;
+    this.#httpReady = null;
+    this.#httpPort = 0;
+    await new Promise((resolve) => srv.close(() => resolve()));
   }
 }

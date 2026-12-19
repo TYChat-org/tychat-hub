@@ -274,6 +274,36 @@ export class Hub {
     return { id, seq };
   }
 
+  /**
+   * 向指定用户的全部已认证连接发送一条信封（服务端插件 host.sendTo 用）。
+   * @param {string} userId
+   * @param {object} envelope 协议信封（已由内核校验/规范化）
+   * @returns {number} 送达的连接数
+   */
+  sendToUser(userId, envelope) {
+    if (typeof userId !== 'string' || !userId) return 0;
+    let n = 0;
+    for (const c of this.#clients) {
+      if (c.state === STATE.AUTHED && c.userId === userId) {
+        if (this.#send(c, envelope)) n++;
+      }
+    }
+    return n;
+  }
+
+  /**
+   * 向所有已认证连接发送一条信封（服务端插件 host.broadcast 用）。
+   * @param {object} envelope
+   * @returns {number} 送达的连接数
+   */
+  broadcast(envelope) {
+    let n = 0;
+    for (const c of this.#clients) {
+      if (c.state === STATE.AUTHED && this.#send(c, envelope)) n++;
+    }
+    return n;
+  }
+
   /** 频道概览：id、成员数、最新 seq（控制台 channels 命令用） */
   listChannelSummary() {
     return this.#store.listChannels().map((c) => ({

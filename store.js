@@ -288,6 +288,14 @@ export class Store {
   }
 
   /**
+   * 插件命名空间的受限建表：仅 CREATE TABLE IF NOT EXISTS。
+   * 表名必须以 plugin_ 开头、列名/类型都由内核白名单校验后才可传入。
+   */
+  ensureTable(name, columnsSql) {
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS "${name}" (${columnsSql})`);
+  }
+
+  /**
    * 补拉：返回 seq 大于 afterSeq 的消息，按 seq 升序。
    * @returns {{msgs:object[], hasMore:boolean, lastSeq:number}}
    */

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import http from 'node:http';
 
 import { ServerKernel, PLUGIN_DIR_NAME } from '../kernel/kernel.js';
 import { Store } from '../store.js';
@@ -278,4 +279,159 @@ test('主内核的 permissions 声明为空时 host.send 会抛错且 activate �
 
   assert.equal(globalThis.__xprsSelfCatch, true);
   delete globalThis.__xprsSelfCatch;
+});
+
+function httpGetJson(port, path, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.get({ host: '127.0.0.1', port, path, headers }, (res) => {
+      let data = '';
+      res.on('data', (c) => {
+        data += c;
+      });
+      res.on('end', () => {
+        let body = null;
+        try {
+          body = JSON.parse(data);
+        } catch {
+          /* 非 JSON */
+        }
+        resolve({ status: res.statusCode, body });
+      });
+    });
+    req.on('error', reject);
+    req.setTimeout(5000, () => req.destroy(new Error('timeout')));
+  });
+}
+
+test('host.sendTo / host.broadcast 调用 Hub 并返回送达数；缺 ChatSend 被拒并审计', async () => {
+  const hubDir = makeHubDir();
+  writePlugin(hubDir, 'notifier', manifest('notifier', ['ChatSend']), `
+    export function activate(host) {
+      globalThis.__xprsNotify = {
+        to: host.sendTo('u_target', { type: 'chat.recv', body: { kind: 'text', text: 'hi' }, via: 'notifier' }),
+        all: host.broadcast({ type: 'chat.recv', body: { kind: 'text', text: 'all' } }),
+      };
+    }
+  `);
+  writePlugin(hubDir, 'nochat', manifest('nochat'), `
+    export function activate(host) {
+      try { host.sendTo('u_x', { body: {} }); globalThis.__xprsNoChat = 'no-error'; }
+      catch (e) { globalThis.__xprsNoChat = e.code + ':' + e.permission; }
+    }
+  `);
+
+  const calls = [];
+  const stubHub = {
+    sendToUser(userId, env) {
+      calls.push({ kind: 'to', userId, env });
+      return 1;
+    },
+    broadcast(env) {
+      calls.push({ kind: 'all', env });
+      return 2;
+    },
+  };
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, hub: stubHub, logger: silent });
+  await kernel.scan();
+  assert.equal(await kernel.activate('notifier'), true);
+  assert.equal(await kernel.activate('nochat'), true);
+
+  assert.deepEqual(globalThis.__xprsNotify, { to: 1, all: 2 });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].kind, 'to');
+  assert.equal(calls[0].userId, 'u_target');
+  assert.equal(calls[0].env.type, 'chat.recv');
+  assert.equal(calls[0].env.to, 'u_target');
+  assert.equal(calls[0].env.from, 'server');
+  assert.equal(calls[0].env.body.text, 'hi');
+  assert.equal(calls[0].env.via, 'notifier');
+  assert.equal(calls[1].kind, 'all');
+  assert.equal(calls[1].env.type, 'chat.recv');
+
+  assert.equal(globalThis.__xprsNoChat, 'PERMISSION_DENIED:ChatSend');
+  const audit = kernel.auditLog();
+  assert.ok(audit.some((a) => a.pluginId === 'nochat' && a.action === 'host.sendTo' && a.permission === 'ChatSend'));
+  delete globalThis.__xprsNotify;
+  delete globalThis.__xprsNoChat;
+});
+
+test('host.store.appendMessage / ensureTable 可用；非法表名被拒；缺权限审计', async () => {
+  const hubDir = makeHubDir();
+  const store = new Store(':memory:');
+  writePlugin(hubDir, 'writer', manifest('writer', ['StorageWrite']), `
+    export function activate(host) {
+      host.store.ensureTable('plugin_writer_kv', [{ name: 'k', type: 'TEXT' }, { name: 'v', type: 'TEXT' }]);
+      host.store.ensureTable('plugin_writer_kv', [{ name: 'k', type: 'TEXT' }, { name: 'v', type: 'TEXT' }]);
+      const r = host.store.appendMessage({ id: 'svc_1', channel: '#general', text: '来自插件', via: 'writer' });
+      globalThis.__xprsAppend = r;
+      try { host.store.ensureTable('users', [{ name: 'id', type: 'TEXT' }]); globalThis.__xprsBadTable = 'no-error'; }
+      catch (e) { globalThis.__xprsBadTable = e.message; }
+    }
+  `);
+  writePlugin(hubDir, 'noswrite', manifest('noswrite'), `
+    export function activate(host) {
+      try { host.store.appendMessage({ channel: '#general', text: 'x' }); globalThis.__xprsNoWrite = 'no-error'; }
+      catch (e) { globalThis.__xprsNoWrite = e.code + ':' + e.permission; }
+    }
+  `);
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, store, logger: silent });
+  await kernel.scan();
+  assert.equal(await kernel.activate('writer'), true);
+  assert.equal(await kernel.activate('noswrite'), true);
+
+  assert.equal(globalThis.__xprsAppend.duplicate, false);
+  assert.ok(globalThis.__xprsAppend.seq >= 1);
+  assert.equal(globalThis.__xprsAppend.message.via, 'writer');
+  const page = store.messagesAfter('#general', 0, 10);
+  assert.equal(page.msgs[0].id, 'svc_1');
+  assert.equal(page.msgs[0].body.text, '来自插件');
+  assert.equal(page.msgs[0].via, 'writer');
+  assert.ok(globalThis.__xprsBadTable.includes('plugin_'));
+
+  assert.equal(globalThis.__xprsNoWrite, 'PERMISSION_DENIED:StorageWrite');
+  assert.ok(kernel.auditLog().some((a) => a.pluginId === 'noswrite' && a.action === 'host.store.appendMessage'));
+  delete globalThis.__xprsAppend;
+  delete globalThis.__xprsBadTable;
+  delete globalThis.__xprsNoWrite;
+});
+
+test('host.http.route 注册路由与 token 鉴权（401/200/404）；缺 NetListen 审计', async () => {
+  const hubDir = makeHubDir();
+  writePlugin(hubDir, 'web', manifest('web', ['NetListen']), `
+    export function activate(host) {
+      host.http.route('GET', '/hello', (req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+      globalThis.__xprsWeb = { ready: host.http.ready(), token: host.http.token };
+    }
+  `);
+  writePlugin(hubDir, 'noweb', manifest('noweb'), `
+    export function activate(host) {
+      try { host.http.route('GET', '/x', () => {}); globalThis.__xprsNoRoute = 'no-error'; }
+      catch (e) { globalThis.__xprsNoRoute = e.code + ':' + e.permission; }
+    }
+  `);
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, logger: silent });
+  await kernel.scan();
+  assert.equal(await kernel.activate('web'), true);
+  assert.equal(await kernel.activate('noweb'), true);
+
+  const token = globalThis.__xprsWeb.token;
+  const port = await globalThis.__xprsWeb.ready;
+  assert.ok(port > 0);
+
+  assert.equal((await httpGetJson(port, '/hello')).status, 401);
+  const ok = await httpGetJson(port, '/hello', { 'x-xpr-token': token });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(ok.body, { ok: true });
+  const bearer = await httpGetJson(port, '/hello', { authorization: `Bearer ${token}` });
+  assert.equal(bearer.status, 200);
+  assert.equal((await httpGetJson(port, '/nope', { 'x-xpr-token': token })).status, 404);
+
+  assert.equal(globalThis.__xprsNoRoute, 'PERMISSION_DENIED:NetListen');
+  assert.ok(kernel.auditLog().some((a) => a.pluginId === 'noweb' && a.action === 'host.http.route'));
+  await kernel.closeHttp();
+  delete globalThis.__xprsWeb;
+  delete globalThis.__xprsNoRoute;
 });

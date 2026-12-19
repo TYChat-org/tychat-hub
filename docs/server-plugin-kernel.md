@@ -295,18 +295,20 @@ host.store.removeFile(fileId)  // 需要 StorageWrite 权限；删除后发布 F
 // ✅ 插件私有配置（ServerExPlugin/.config/<id>.json，原子写）
 host.config.get(key) / set(key, value)   // 需要 ConfigRead / ConfigWrite
 
-// 🧭 规划（未实现，留待后续版本）
-host.onReady(fn) / host.onShutdown(fn)    // 现在可用事件 ServerReady / ServerStopping
-host.sendTo(userId, env)                  // Hub 尚无公开的定向发送接口
-host.broadcast(env)
-host.store.appendMessage(record)
-host.store.ensureTable(...)
-host.http.route(method, path, handler)    // 插件自己 NetListen（如 files）
-host.http.port
+// 生命周期：用事件 ServerReady / ServerStopping 替代 onReady/onShutdown（不单独提供）
+// ✅ P0 补齐（2026-12-19）
+host.sendTo(userId, env)                  // 需要 ChatSend；返回送达连接数；env 为协议信封（缺省 from=server / to=userId）
+host.broadcast(env)                       // 需要 ChatSend；向所有已认证连接发送；返回送达连接数
+host.store.appendMessage(record)          // 需要 StorageWrite；按协议落库（不自动广播）：{ id?, channel, text | body?, sender?, kind?, ts?, via? }
+host.store.ensureTable(name, columns)     // 需要 StorageWrite；表名必须以 plugin_ 开头（[a-z][a-z0-9_]{0,48}）；列 [{name,type}] ∈ TEXT/INTEGER/REAL/BLOB，≤32 列
+host.http.route(method, path, handler)    // 需要 NetListen；仅进程内插件（handler 是函数）；路由统一鉴权：x-xpr-token 或 Authorization: Bearer <token>
+host.http.port / host.http.token          // 懒启动，仅监听 127.0.0.1 的随机端口；await host.http.ready() 取端口
 ```
 
 **边界原则**：`host.store` 只暴露语义化方法，**不给 `DatabaseSync` 实例**——插件不能
 直接跑 SQL 改表（防止绕过内核与破坏 schema）。
+
+**进程外 HostCall 白名单**新增 `SendTo`、`Broadcast`、`StoreAppendMessage`、`StoreEnsureTable`、`HttpPort`、`HttpToken`；`HttpRoute` 不支持进程外（handler 不能跨进程传递；需要 HTTP 的进程外插件请自行 `NetListen` 起服务）。
 
 **激活上下文守卫**：`host` 与某一次激活（generation）绑定。activate 超时/失败/停用，
 或已开始新一代激活后，旧 host 的 `provide/on/off/onPipeline/send/store.*/config.*`
