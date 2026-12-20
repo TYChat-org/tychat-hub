@@ -49,6 +49,14 @@ const COMMAND_DOCS = [
     summary: '运行统计：消息总数、用户数、频道数、连接数、运行时长',
   },
   {
+    group: '信息',
+    name: 'audit',
+    aliases: [],
+    usage: '[条数]',
+    summary: '插件越权审计：最近 N 条（默认 20；有 dataDir 时读落盘 audit/audit.jsonl，含轮转历史）',
+    example: 'audit 50',
+  },
+  {
     group: '用户与邀请',
     name: 'invite',
     aliases: [],
@@ -311,6 +319,22 @@ export function runAdminCommand(hub, line, { onStop, kernel = null } = {}) {
         `  频道总数 : ${s.channels}`,
         `  当前连接 : ${s.clients}（在线 ${s.online}）`,
         `  运行时长 : ${formatUptime(s.uptimeMs)}`,
+      ].join('\n');
+    }
+
+    case 'audit': {
+      if (!kernel) return '插件内核未接入。';
+      const n = Number.parseInt(rest, 10);
+      const limit = Number.isFinite(n) && n > 0 ? Math.min(n, 200) : 20;
+      const list = typeof kernel.auditQuery === 'function'
+        ? kernel.auditQuery({ limit })
+        : kernel.auditLog().slice(-limit);
+      if (list.length === 0) return '没有审计记录。';
+      const persisted = kernel.auditPersisted === true;
+      const rows = list.map((r) => `  ${new Date(r.ts).toLocaleString()}  ${r.pluginId}  ${r.action}  需要 ${r.permission}`);
+      return [
+        `审计记录（最近 ${list.length} 条，${persisted ? '落盘 audit/audit.jsonl + 内存环' : '仅内存环（未接入 dataDir）'}）：`,
+        ...rows,
       ].join('\n');
     }
 

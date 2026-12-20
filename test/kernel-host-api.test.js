@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import http from 'node:http';
 
@@ -582,4 +582,33 @@ test('host.schedule：参数校验、每插件上限 32 与 once 一次性', asy
   delete globalThis.__schedErrs;
   delete globalThis.__schedOk;
   delete globalThis.__schedOnceCalls;
+});
+
+test('auditQuery：越权审计落盘到 dataDir/audit/audit.jsonl，重启内核后仍可查', async () => {
+  const hubDir = makeHubDir();
+  const dataDir = makeHubDir();
+  writePlugin(hubDir, 'denied', manifest('denied'), `
+    export function activate(host) {
+      for (let i = 0; i < 3; i++) { try { host.send('#general', 'x'); } catch (e) { /* PERMISSION_DENIED 预期 */ } }
+    }
+  `);
+  const { store, hub } = makeHub();
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, hub, store, dataDir, logger: silent });
+  await kernel.scan();
+  assert.equal(await kernel.activate('denied'), true);
+  assert.equal(kernel.auditPersisted, true);
+  const recent = kernel.auditQuery({ limit: 2 });
+  assert.equal(recent.length, 2);
+  assert.equal(recent[1].pluginId, 'denied');
+  assert.equal(recent[1].action, 'host.send');
+  assert.equal(recent[1].permission, 'ChatSend');
+  const file = join(dataDir, 'audit', 'audit.jsonl');
+  assert.ok(existsSync(file));
+
+  // 新内核（模拟重启）：内存环为空，但 auditQuery 从落盘读回历史
+  const kernel2 = new ServerKernel({ trustPolicy: 'off', hubDir, hub, store, dataDir, logger: silent });
+  assert.equal(kernel2.auditLog().length, 0);
+  const hist = kernel2.auditQuery({ pluginId: 'denied', limit: 50 });
+  assert.ok(hist.length >= 3);
+  assert.equal(hist[hist.length - 1].permission, 'ChatSend');
 });

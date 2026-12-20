@@ -22,6 +22,7 @@ import { MSG } from '../constants.js';
 
 import { ServerEventBus } from './event-bus.js';
 import { ServerPipeline } from './pipeline.js';
+import { AuditFile, filterAudit } from './audit-log.js';
 import { CapabilityRegistry } from './registry.js';
 import { TrustStore } from './trust.js';
 import { parseManifestFile, SERVER_API_VERSION } from './manifest.js';
@@ -141,6 +142,8 @@ export class ServerKernel extends EventEmitter {
   #dataDir = null;
   /** 越权审计（环形，最多 AUDIT_MAX 条） @type {{ts:number, pluginId:string, action:string, permission:string}[]} */
   #audit = [];
+  /** @type {AuditFile|null} 审计落盘（dataDir 可用时）；内存环始终保留最近 AUDIT_MAX 条 */
+  #auditFile = null;
 
   // ---- 宿主 HTTP 服务（host.http；首次 route/ready 时懒启动，仅 127.0.0.1 随机端口）----
   #httpServer = null;
@@ -173,6 +176,7 @@ export class ServerKernel extends EventEmitter {
     this.#hub = hub;
     this.#store = store;
     this.#dataDir = dataDir ?? null;
+    this.#auditFile = this.#dataDir ? new AuditFile(join(this.#dataDir, 'audit')) : null;
     this.#bus = new ServerEventBus({
       logger: this.#logger,
       onError: (e) => this.#reportPluginError(e.pluginId, e.topic, e.message),
@@ -201,6 +205,48 @@ export class ServerKernel extends EventEmitter {
   /** 越权审计记录（副本） */
   auditLog() {
     return [...this.#audit];
+  }
+
+  /** 审计是否落盘（dataDir 可用时为 true） */
+  get auditPersisted() {
+    return !!this.#auditFile;
+  }
+
+  /**
+   * 查询审计记录：有 dataDir 时读落盘 JSONL（含轮转历史，最老→最新），否则读内存环。
+   * @param {{limit?:number, pluginId?:string, action?:string, permission?:string, sinceTs?:number}} [filter]
+   * @returns {{ts:number, pluginId:string, action:string, permission:string}[]} 按时间升序，最多 limit 条（默认 200，上限 2000）
+   */
+  auditQuery(filter = {}) {
+    const limit = Math.min(Math.max(Number(filter.limit) || 200, 1), 2000);
+    let list;
+    if (this.#auditFile) {
+      try {
+        list = this.#auditFile.readAll();
+      } catch (err) {
+        this.#logger.warn(`[xprs] 读取审计落盘失败（改用内存环）：${err?.message ?? err}`);
+        list = [...this.#audit];
+      }
+    } else {
+      list = [...this.#audit];
+    }
+    list = filterAudit(list, filter);
+    if (list.length > limit) list = list.slice(-limit);
+    return list;
+  }
+
+  /** 记录一条审计：内存环 + 落盘（失败只警告）+ 通知 audit 事件 */
+  #recordAudit(rec) {
+    this.#audit.push(rec);
+    if (this.#audit.length > ServerKernel.AUDIT_MAX) this.#audit.shift();
+    if (this.#auditFile) {
+      try {
+        this.#auditFile.append(rec);
+      } catch (err) {
+        this.#logger.warn(`[xprs] 审计落盘失败：${err?.message ?? err}`);
+      }
+    }
+    this.emit('audit', rec);
   }
 
   /** 当前信任策略 */
@@ -1107,9 +1153,7 @@ export class ServerKernel extends EventEmitter {
       if (haystack.includes(permission)) return;
 
       const rec = { ts: Date.now(), pluginId: id, action, permission };
-      this.#audit.push(rec);
-      if (this.#audit.length > ServerKernel.AUDIT_MAX) this.#audit.shift();
-      this.emit('audit', rec);
+      this.#recordAudit(rec);
 
       this.#logger.warn(`[xprs] ${prefix} 越权尝试：${action} 需要 ${permission}`);
       throw new PermissionError(permission, action);

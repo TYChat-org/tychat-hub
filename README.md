@@ -36,6 +36,7 @@ node hub.js --port 8418 --invite <邀请码> --name <名称>
 在 TYChat-backend 拉起服务端后，直接在这个控制台窗口敲命令（不区分大小写；名字与别名等价）：
 
 - `help`：按分组列出全部命令；`help <命令>` 查看单条命令的用法与示例（例：`help ban`）
+- `audit [条数]`：插件越权审计（最近 N 条，默认 20；有 dataDir 时读落盘的 `audit/audit.jsonl`，含轮转历史）
 - `status` / `online` / `channels` / `stats`：运行状态与在线信息
 - `invite` / `invite new`：查看或重新生成邀请码
 - `kick <名字|ID>` / `ban <IP|名字>` / `unban` / `bans`：用户与封禁管理

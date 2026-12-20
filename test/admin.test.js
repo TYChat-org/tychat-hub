@@ -353,3 +353,25 @@ test('IPv6 映射地址也能匹配', async () => {
     await ctx.close();
   }
 });
+
+test('audit 命令显示最近审计记录（无记录时给出提示）', async () => {
+  const ctx = await startHub();
+  try {
+    const kernel = {
+      auditPersisted: true,
+      auditQuery: () => [
+        { ts: Date.now(), pluginId: 'p1', action: 'host.send', permission: 'ChatSend' },
+      ],
+    };
+    const out = runAdminCommand(ctx.hub, 'audit 10', { kernel });
+    assert.match(out, /p1/);
+    assert.match(out, /host\.send/);
+    assert.match(out, /ChatSend/);
+    assert.match(out, /落盘/);
+    const empty = runAdminCommand(ctx.hub, 'audit', { kernel: { auditPersisted: false, auditQuery: () => [] } });
+    assert.match(empty, /没有审计记录/);
+    assert.match(runAdminCommand(ctx.hub, 'audit'), /内核未接入/);
+  } finally {
+    await ctx.close();
+  }
+});
