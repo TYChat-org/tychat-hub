@@ -796,10 +796,14 @@ export class ServerKernel extends EventEmitter {
       this.#emitState(entry, null);
       return true;
     } catch (err) {
+      const priorError = entry.error;
       this.#scheduleClear(entry);
       await this.#cleanupProcess(entry);
       entry.state = 'Failed';
-      entry.error = err?.message ?? String(err);
+      // 资源超限终止（#handleProcessExit 已记录具体原因）不被「插件进程已退出」的泛化错误覆盖
+      const keepPrior = priorError
+        && (priorError.includes('资源限制') || priorError.includes('熔断'));
+      entry.error = keepPrior ? priorError : (err?.message ?? String(err));
       this.#logger.error(`[xprs] 进程插件 ${id} 激活失败：${entry.error}`);
       this.#emitState(entry, entry.error);
       return false;
