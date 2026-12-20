@@ -445,3 +445,20 @@ host.http.port / host.http.token          // 懒启动，仅监听 127.0.0.1 的
   `once: true` 触发一次后自动移除。插件停用、激活失败或进程退出后内核清理全部任务（`#scheduleClear`），tick 时插件非 Active 也会自清理。
 - 走 `HostCall` 线名白名单：`Schedule` / `Unschedule`（`PROCESS_HOST_METHODS`）；无需新权限（已信任插件模型，与 HostConfigGet/Set 一致）。
 - 测试：`hub/test/kernel-host-api.test.js`（进程内定时触发/停用清理/参数校验/上限）；进程外 SDK 的同样调用需在可 spawn 的真实进程环境验证。
+
+## 进程外插件资源配额（P2 §4.4）
+
+- 服务端清单 `runtime.limits`（全部可选，缺省见下）：
+  - `memoryMb`（默认 1024，0 = 不检查）：每 `memoryPollMs`（默认 2000，>=200）轮询一次主进程内存——
+    Windows 用 `tasklist /FI "PID eq <pid>" /FO CSV /NH`（Working Set），Linux 读 `/proc/<pid>/status` 的 VmRSS；macOS 暂不支持（跳过）；
+  - `maxOutputBytes`（默认 32 MiB）：stdout+stderr 累计输出字节上限；
+  - `maxLifetimeMs`（默认 0 = 不限，>=1000）：进程最长存活时间；
+  - `maxTrips`（默认 3，1..100）与 `tripWindowMs`（默认 5 分钟，>=1000）：熔断窗口。
+- 任一超限（`ProcessHost.#trip`）：终止进程树（Windows `taskkill /PID <pid> /T /F`；其它 SIGKILL）→ 以 `limitTripped: true`
+  通知内核 → 内核在窗口内累计 `entry.limitTrips`；达到 `maxTrips` 后 `circuitBroken = true`：
+  之后 `kernel.activate(id)` 直接返回 false（state=Failed，error 写明「熔断：…」），直到 `kernel.resetCircuit(id)`；
+  `kernel.isCircuitBroken(id)` 可查询。
+- 清单校验：`runtime.limits` 必须是对象；数值字段必须是范围内的整数（越界 → 该插件清单无效）。
+- **局限**：没有 CPU 时间硬配额，也没有真正的 OS Job Object——`hub` 零 npm 依赖、纯 Node 无原生绑定；
+  内存监控是软限额（轮询间隔、只看主进程、不含子进程树累计）；进程树终止在 Windows 依赖 `taskkill`。
+- 测试：`hub/test/limits.test.js`（内存输出解析、limits 默认/覆盖/非法校验；真进程超限→熔断→resetCircuit 的用例在不能 spawn 的环境自动跳过）。

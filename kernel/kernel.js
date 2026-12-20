@@ -436,6 +436,21 @@ export class ServerKernel extends EventEmitter {
     return this.#plugins.get(id)?.proc ?? null;
   }
 
+  /** 是否处于资源超限熔断状态（activate 会被拒绝，直到 resetCircuit 解除） */
+  isCircuitBroken(id) {
+    return !!this.#plugins.get(id)?.circuitBroken;
+  }
+
+  /** 解除熔断并清空超限计数；返回插件是否存在 */
+  resetCircuit(id) {
+    const entry = this.#plugins.get(id);
+    if (!entry) return false;
+    entry.circuitBroken = false;
+    entry.circuitError = null;
+    entry.limitTrips = [];
+    return true;
+  }
+
   // -------------------------------------------------------------------------
   // 生命周期
   // -------------------------------------------------------------------------
@@ -451,6 +466,13 @@ export class ServerKernel extends EventEmitter {
     const entry = this.#plugins.get(id);
     if (!entry) {
       this.#logger.warn(`[xprs] 激活失败：找不到插件 ${id}`);
+      return false;
+    }
+    if (entry.circuitBroken) {
+      entry.state = 'Failed';
+      entry.error = entry.circuitError || '熔断：近期资源超限，已暂停激活（resetCircuit 后解除）';
+      this.#emitState(entry, entry.error);
+      this.#logger.warn(`[xprs] 插件 ${id} 处于资源熔断状态，拒绝激活`);
       return false;
     }
     return this.#withLock(entry, () => this.#activateLocked(entry));
@@ -715,6 +737,7 @@ export class ServerKernel extends EventEmitter {
       entryFile: entryAbs,
       args: manifest.runtime.args ?? [],
       logger: this.#logger,
+      limits: manifest.runtime.limits,
     });
     entry.proc = proc;
 
@@ -800,6 +823,18 @@ export class ServerKernel extends EventEmitter {
   #handleProcessExit(entry, info) {
     const id = entry.manifest.id;
     if (entry.proc) entry.proc = null;
+    if (info?.limitTripped) {
+      const limits = entry.manifest.runtime.limits || {};
+      const now = Date.now();
+      const win = limits.tripWindowMs || 5 * 60 * 1000;
+      const maxTrips = limits.maxTrips || 3;
+      entry.limitTrips = (entry.limitTrips || []).concat(now).filter((t) => now - t <= win);
+      if (entry.limitTrips.length >= maxTrips) {
+        entry.circuitBroken = true;
+        entry.circuitError = `熔断：${win}ms 内资源超限 ${entry.limitTrips.length} 次，已暂停激活（需要 resetCircuit 恢复）`;
+        this.#logger.error(`[xprs] 插件 ${id} ${entry.circuitError}`);
+      }
+    }
     this.#bus.unsubscribePlugin(id);
     this.#pipeline.unregisterPlugin(id);
     this.#registry.unregisterPlugin(id);

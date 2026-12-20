@@ -13,8 +13,29 @@
  * 并且插件拿不到内核内部对象（能力实现对象 provide 暂不支持进程外）。
  */
 
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+
+/** tasklist /FI "PID eq <pid>" /FO CSV /NH 输出 → 内存 KB（取不到返回 -1） */
+export function parseTasklistMemoryKb(text) {
+  const s = String(text || '').trim();
+  if (!s) return -1;
+  const line = s.split(/\r?\n/)[0];
+  const cols = line.match(/"([^"]*)"/g);
+  if (!cols || cols.length < 5) return -1;
+  const mem = cols[cols.length - 1].replace(/"/g, '').trim();
+  const m = mem.match(/([\d,]+)\s*(K|KB)?/i);
+  if (!m) return -1;
+  const kb = Number(m[1].replace(/,/g, ''));
+  return Number.isFinite(kb) ? kb : -1;
+}
+
+/** Linux /proc/<pid>/status → VmRSS（KB；取不到返回 -1） */
+export function parseProcStatusVmRssKb(text) {
+  const m = String(text || '').match(/^VmRSS:\s+(\d+)\s+kB/m);
+  return m ? Number(m[1]) : -1;
+}
 
 /** 子进程环境变量白名单（不让插件进程继承 Hub 的全部环境，如凭据/密钥） */
 const ENV_ALLOW = [
@@ -53,6 +74,15 @@ export class ProcessHost {
   #args;
   /** @type {any} */
   #logger;
+  /** @type {{memoryMb:number,maxOutputBytes:number,maxLifetimeMs:number,memoryPollMs:number}} */
+  #limits;
+  #outputBytes = 0;
+  /** @type {any} */
+  #watchTimer = null;
+  /** @type {any} */
+  #lifeTimer = null;
+  #memCheckPending = false;
+  #tripped = false;
   #nextId = 1;
   /** @type {Map<number, {resolve:Function, reject:Function, timer:any}>} */
   #pending = new Map();
@@ -68,13 +98,20 @@ export class ProcessHost {
   #resolveExit = null;
 
   /**
-   * @param {{pluginId:string, entryFile:string, args?:string[], logger?:any}} options
+   * @param {{pluginId:string, entryFile:string, args?:string[], logger?:any, limits?:object}} options
    */
-  constructor({ pluginId, entryFile, args = [], logger = null }) {
+  constructor({ pluginId, entryFile, args = [], logger = null, limits = null }) {
     this.#pluginId = pluginId;
     this.#entryFile = entryFile;
     this.#args = Array.isArray(args) ? args.filter((a) => typeof a === 'string') : [];
     this.#logger = logger;
+    const l = limits && typeof limits === 'object' ? limits : {};
+    this.#limits = {
+      memoryMb: Number.isInteger(l.memoryMb) && l.memoryMb >= 0 ? l.memoryMb : 1024,
+      maxOutputBytes: Number.isInteger(l.maxOutputBytes) && l.maxOutputBytes > 0 ? l.maxOutputBytes : 32 * 1024 * 1024,
+      maxLifetimeMs: Number.isInteger(l.maxLifetimeMs) && l.maxLifetimeMs > 0 ? l.maxLifetimeMs : 0,
+      memoryPollMs: Number.isInteger(l.memoryPollMs) && l.memoryPollMs >= 200 ? l.memoryPollMs : 2000,
+    };
   }
 
   get alive() {
@@ -117,6 +154,9 @@ export class ProcessHost {
 
     this.#child = child;
     this.#alive = true;
+    this.#outputBytes = 0;
+    this.#tripped = false;
+    this.#startWatchdogs();
 
     child.stdin.on('error', () => {
       /* 进程已退出时写 stdin 会 EPIPE，忽略 */
@@ -127,6 +167,7 @@ export class ProcessHost {
 
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk) => {
+      if (!this.#countOutput(chunk)) return;
       for (const line of String(chunk).split('\n')) {
         if (line.trim()) {
           this.#logger?.info?.(`[plugin:${this.#pluginId}] ${line}`);
@@ -212,6 +253,94 @@ export class ProcessHost {
 
   // -------------------------------------------------------------------------
 
+  // ---- 资源配额（P2 §4.4）：输出总量 / 最长存活 / 内存轮询 → 超限终止 + limitTripped ----
+  #startWatchdogs() {
+    this.#stopWatchdogs();
+    if (this.#limits.maxLifetimeMs > 0) {
+      this.#lifeTimer = setTimeout(() => {
+        this.#trip(`运行超过最长存活时间 ${this.#limits.maxLifetimeMs}ms`);
+      }, this.#limits.maxLifetimeMs);
+      if (this.#lifeTimer?.unref) this.#lifeTimer.unref();
+    }
+    if (this.#limits.memoryMb > 0) {
+      this.#watchTimer = setInterval(() => this.#checkMemory(), this.#limits.memoryPollMs);
+      if (this.#watchTimer?.unref) this.#watchTimer.unref();
+    }
+  }
+
+  #stopWatchdogs() {
+    if (this.#lifeTimer) {
+      clearTimeout(this.#lifeTimer);
+      this.#lifeTimer = null;
+    }
+    if (this.#watchTimer) {
+      clearInterval(this.#watchTimer);
+      this.#watchTimer = null;
+    }
+  }
+
+  #countOutput(chunk) {
+    if (!this.#alive) return true;
+    this.#outputBytes += Buffer.byteLength(String(chunk), 'utf8');
+    if (this.#outputBytes > this.#limits.maxOutputBytes) {
+      this.#trip(`输出总量超过上限 ${this.#limits.maxOutputBytes} 字节`);
+      return false;
+    }
+    return true;
+  }
+
+  #checkMemory() {
+    if (!this.#child || !this.#alive || this.#memCheckPending) return;
+    const pid = this.#child.pid;
+    if (!pid) return;
+    this.#memCheckPending = true;
+    const done = (kb) => {
+      this.#memCheckPending = false;
+      if (kb < 0 || !this.#alive) return;
+      const bytes = kb * 1024;
+      if (bytes > this.#limits.memoryMb * 1024 * 1024) {
+        this.#trip(`内存 ${Math.round(bytes / 1048576)} MiB 超过上限 ${this.#limits.memoryMb} MiB`);
+      }
+    };
+    if (process.platform === 'win32') {
+      execFile('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], { windowsHide: true },
+        (err, stdout) => done(err ? -1 : parseTasklistMemoryKb(stdout)));
+    } else if (process.platform === 'linux') {
+      try {
+        done(parseProcStatusVmRssKb(readFileSync(`/proc/${pid}/status`, 'utf8')));
+      } catch {
+        done(-1);
+      }
+    } else {
+      done(-1);
+    }
+  }
+
+  #killTree() {
+    const child = this.#child;
+    if (!child) return;
+    if (process.platform === 'win32' && child.pid) {
+      try {
+        const k = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+        k.on('error', () => {
+          try { child.kill(); } catch { /* ignore */ }
+        });
+      } catch {
+        try { child.kill(); } catch { /* ignore */ }
+      }
+    } else {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+    }
+  }
+
+  #trip(reason) {
+    if (this.#tripped || !this.#alive) return;
+    this.#tripped = true;
+    this.#logger?.warn?.(`[plugin:${this.#pluginId}] 资源限制：${reason}，终止插件进程`);
+    this.#killTree();
+    this.#handleExit({ code: null, signal: null, error: `资源限制：${reason}`, limitTripped: true });
+  }
+
   #write(obj) {
     if (!this.#child || !this.#alive) {
       throw new Error(`插件进程已退出：${this.#pluginId}`);
@@ -220,6 +349,7 @@ export class ProcessHost {
   }
 
   #onData(chunk) {
+    if (!this.#countOutput(chunk)) return;
     this.#buffer += chunk;
 
     if (this.#buffer.length > ProcessHost.MAX_LINE_BYTES) {
@@ -313,6 +443,7 @@ export class ProcessHost {
   }
 
   #handleExit(info) {
+    this.#stopWatchdogs();
     const wasAlive = this.#alive;
     this.#alive = false;
     this.#child = null;

@@ -119,6 +119,38 @@ export function validateManifest(raw, pluginDir) {
       }
     }
 
+    // ---- 进程外资源配额（P2 §4.4，runtime.limits，全部可选）----
+    const limits = {
+      memoryMb: 1024,
+      maxOutputBytes: 32 * 1024 * 1024,
+      maxLifetimeMs: 0,
+      maxTrips: 3,
+      tripWindowMs: 5 * 60 * 1000,
+      memoryPollMs: 2000,
+    };
+    const limitsRaw = raw.runtime.limits;
+    if (limitsRaw !== undefined) {
+      if (limitsRaw === null || typeof limitsRaw !== 'object' || Array.isArray(limitsRaw)) {
+        errors.push('runtime.limits 必须是对象');
+      } else {
+        const intIn = (key, min, max) => {
+          const v = limitsRaw[key];
+          if (v === undefined) return;
+          if (!Number.isInteger(v) || v < min || v > max) {
+            errors.push(`runtime.limits.${key} 必须是 ${min}..${max} 的整数`);
+            return;
+          }
+          limits[key] = v;
+        };
+        intIn('memoryMb', 0, 65536);            // 0 = 不检查内存
+        intIn('maxOutputBytes', 1024, 2147483647);
+        intIn('maxLifetimeMs', 1000, 2147483647); // 缺省 0 = 不限存活时间
+        intIn('maxTrips', 1, 100);
+        intIn('tripWindowMs', 1000, 86400000);
+        intIn('memoryPollMs', 200, 600000);
+      }
+    }
+
     const timeout = raw.runtime.activateTimeoutMs;
     runtime = {
       type: type === 'process' ? 'process' : 'in-process',
@@ -126,6 +158,7 @@ export function validateManifest(raw, pluginDir) {
       args,
       activateTimeoutMs:
         Number.isInteger(timeout) && timeout > 0 ? timeout : DEFAULT_ACTIVATE_TIMEOUT_MS,
+      limits,
     };
   }
 
