@@ -478,3 +478,11 @@ host.http.port / host.http.token          // 懒启动，仅监听 127.0.0.1 的
 - `sendTo`/`broadcast` 的 `env.body.decor` 原样保留；`store` 无需新列。
 - 客户端渲染为只读文本：角标进消息元信息，`fold`/`linkPreview` 作为正文末尾的文本块（`▸ 标题` / `[链接] 标题`），不做自动抓取（由插件提供文字）。
 - 测试：`hub/test/kernel-host-api.test.js`（host.send 第四参 decor 落库/回带）。
+
+## 交互式卡片（P2 §4.1 补）
+
+- `host.send(channelId, text, card, decor)`：若 `card` 是对象且没有 `plugin` 字段，内核自动补成发送方插件 id（`{...card, plugin: id}`），
+  这样客户端点了卡片按钮/表单后知道把 `HostCardAction` 发给谁；`sendTo`/`broadcast` 的 `env.body.card.plugin` 由插件自己填写。
+- 卡片 `actions`（≤6）/`form`（≤8 字段）的声明与交互约定见 `protocol/docs/plugin-api.md §5`；`HostCardAction` 请求的 `values` 来自表单字段（按 name）。
+- 插件处理器逻辑：收到 `HostCardAction` 后可返回 `{text}`（客户端当普通消息发送）或 `{handled:true}`，也可用 `host.send` 发新消息呈现结果。
+- 测试：`hub/test/kernel-host-api.test.js`（`host.send` 第三参 card 后 `body.card.plugin === 'cardsend'`）。

@@ -632,6 +632,7 @@ test('host.send 第三参数 card：消息 body.card 落库/回带（只读卡�
   const body = JSON.parse(row.body);
   assert.equal(body.text, '卡片正文');
   assert.equal(body.card.title, '卡片标题');
+  assert.equal(body.card.plugin, 'cardsend'); // host.send 自动补发送方插件 id
   assert.equal(body.card.body, '卡片说明');
   assert.equal(body.card.fields[0].label, '状态');
   assert.equal(body.card.fields[0].value, '正常');

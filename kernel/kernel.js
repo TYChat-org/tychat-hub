@@ -1317,7 +1317,11 @@ export class ServerKernel extends EventEmitter {
         assertAlive('host.send');
         requirePerm('ChatSend', 'host.send');
         if (!hub) throw new Error('host.send 不可用：内核未接入 Hub');
-        const res = hub.systemMessage(channelId, text, card, decor);
+        let cardOut = card;
+        if (card && typeof card === 'object' && !Array.isArray(card) && !card.plugin) {
+          cardOut = { ...card, plugin: id }; // 卡片交互默认发给发送方插件
+        }
+        const res = hub.systemMessage(channelId, text, cardOut, decor);
         if (!res) throw new Error(`频道不存在：${channelId}`);
         return res;
       },
