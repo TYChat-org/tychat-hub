@@ -1,6 +1,6 @@
 # XPR-Server 插件内核方案（服务端 · apiVersion 1）
 
-> 状态：**已实施 S0–S6（2026-12-16，含评审修复）**；§11 中标注 🧭 规划的 HostApi 尚未实现
+> 状态：**已实施 S0–S6（2026-12-16，含评审修复）** + 2026-12-20 增量（`host.schedule`、审计落盘/`audit`、资源配额与熔断）；§11 中旧 🧭 规划项均以实现为准
 > 适用对象：TYChat Hub（`server/`，Node 24，零 npm 依赖）
 > 目标：让服务端能力（文件传输、机器人、审计、传输协议、存储）以插件形式接入，
 > 内核保持最小；插件放在 Hub 安装目录下的 `ServerExPlugin/`。
@@ -257,7 +257,7 @@ Discovered → Validated → Armed → Starting ──activate()──▶ Active
 
 ## 11. HostApi（插件 `activate(host)` 拿到的对象）
 
-> 图例：**✅ 已实现**（S0–S6）；**🧭 规划未实现**（不在 v1 范围内，文档不代表现状）。
+> 图例：**✅ 已实现**（S0–S6 及后续增量）；旧 🧭 规划标记已过时（相关 HostApi 已实现）。
 
 ```js
 // ✅ 身份、日志与信息
@@ -349,7 +349,7 @@ host.http.port / host.http.token          // 懒启动，仅监听 127.0.0.1 的
 入口 `main.mjs` 在 `activate(host)` 登记 `FileTransfer` 能力实现（`provide`），Hub 在
 `hub.start()` 后调 `provider.start(httpPort, { maxSize })` 启动 HTTP；`auth.ok` 的
 `file_port`/`file_token`/`max_file_size` 字段名不变，客户端零改动。
-注意：默认 `trustPolicy = 'enforce'`，首次启动需要在控制台执行 `trust files` 才启用文件服务。
+注意：默认 `trustPolicy = 'enforce'`，首次启动需要在控制台执行 `trust FileTransferServerTool` 才启用文件服务（旧名 `files` 已改）。
 
 ---
 
@@ -359,7 +359,7 @@ host.http.port / host.http.token          // 懒启动，仅监听 127.0.0.1 的
 |---|---|---|
 | **S0** ✅ | 清单解析 + 扫描 + 校验 + 拒绝记录（不加载） | 空目录/坏 JSON/缺字段/路径穿越 全部拒绝且不影响 Hub。**已完成 2026-12-16**：`server/kernel/{manifest,kernel,index}.js`，`kernel.test.js` 16 项 |
 | **S1** ✅ | 进程内加载器：`activate`/`deactivate`、超时、状态机、错误隔离、日志 | 一个抛异常的插件不影响其它插件；Hub 不崩。**已完成 2026-12-16**：`activate/deactivate/activateAll/stopAll` + 最小 host + 状态事件，`kernel-lifecycle.test.js` 11 项 |
-| **S2** ✅ | HostApi 核心：`log`、`send`、受限 `store` 查询、`config` + 权限强制 | 插件能发系统消息、读频道列表。**已完成 2026-12-16**：`host.info/send/store.*/config.get|set`；缺权限抛 `PermissionError`（`code=PERMISSION_DENIED`）；`kernel-host-api.test.js` 10 项。**`sendTo` 未做**——Hub 尚无公开的定向发送接口，留待 S3 |
+| **S2** ✅ | HostApi 核心：`log`、`send`、受限 `store` 查询、`config` + 权限强制 | 插件能发系统消息、读频道列表。**已完成 2026-12-16**：`host.info/send/store.*/config.get|set`；缺权限抛 `PermissionError`（`code=PERMISSION_DENIED`）；`kernel-host-api.test.js` 10 项（`sendTo` 已在 S3 补齐，2026-12-20 又补了 `sendTo/broadcast` 的 Hub 接口） |
 | **S3** ✅ | EventBus + 管道（Inbound/Outbound，预算、drop/replace） | 一个"!ping → pong"服务端机器人插件跑通。**已完成 2026-12-16**：`event-bus.js` / `pipeline.js`；`host.on/off/onPipeline`（未声明即抛错）；`hub.js` 的 `#onChatSend` 接入 Inbound/Outbound 管道并改 async + 串行队列；已发布事件见下 |
 | **S4** ✅ | 能力注册表 + 权限审计 + 清单哈希信任 + 依赖检查 | 未授权调用被打日志；清单变更要求重新确认。**已完成 2026-12-16**：`registry.js`、`trust.js`；`trustPolicy`（`enforce` 默认 / `warn` / `off`）；`requires.plugins` 拓扑排序与环检测；审计 `auditLog()` + `audit` 事件；控制台 `plugins/trust/untrust`；`kernel-s4.test.js` 11 项 |
 | **S5** ✅ | 把 `files.js` 迁成 `files` 插件；`auth.ok` 字段保持兼容 | 断点续传、token 撤销、多客户端并发仍通过现有测试。**已完成 2026-12-16**：`server/files.js` → `ServerExPlugin/FileTransferServerTool/`（清单 + `main.mjs` + `file-service.mjs`）；HostApi 增 `host.provide(name, impl)`、`host.info().dataDir`、`host.store.addFile`（`StorageWrite`）；Hub 改为 `kernel.capability('FileTransfer')` 取提供者；`package.ps1` 补打包 `kernel/` 与 `ServerExPlugin/`；`ServerExPlugin/FileTransferServerTool/test/kernel-plugin.test.js` 3 项 |
@@ -426,7 +426,7 @@ host.http.port / host.http.token          // 懒启动，仅监听 127.0.0.1 的
 | 管道/事件共享引用被绕过校验 | pipeline 每个插件拿到 `structuredClone` 的独立副本，仅显式 `replace` 生效；event-bus publish + 每订阅者克隆；Hub 发布用 `#projectMessage` 白名单投影；Outbound replace 增加类型/长度校验 |
 | `ServerStopping` 永远收不到 | `main()` shutdown 顺序改为：publish `ServerStopping` → 等 setImmediate 派发 → `kernel.stopAll()` |
 | 进程宿主边界：stdout 无上限 / env+cwd 继承 | `process-host.js`：`MAX_LINE_BYTES = 1 MiB` 超限终止；`cwd = 插件目录`；env 白名单 + `TYCHAT_PLUGIN_ID`/`TYCHAT_PLUGIN_DIR`；`hello` 必须返回匹配 `apiVersion` 否则失败；进程插件不注册 capabilities |
-| files 首次启用无指引 | README 增「服务端插件首次启用」：`trust files` 后重启；`main()` 启动输出会列出未信任插件与提示 |
+| files 首次启用无指引 | README 增「服务端插件首次启用」：`trust FileTransferServerTool` 后重启（旧名 files 已改）；`main()` 启动输出会列出未信任插件与提示 |
 | 文档与实现漂移 | 文档 §4/§6/§11/§12 更新（删除不存在的 `host-api.js`，未实现 HostApi 标 🧭 规划，入口扩展名修正） |
 | 信任只哈希清单文本 | 指纹改为目录内容：清单 + 全部非 `.` 开头文件（相对路径 + 内容） |
 | 事件队列静默丢 / PluginError 未发布 | 队列满记 warn（首次及每 100 次）；`PluginError` 事件由 `#reportPluginError` 发布；process 崩溃也上报 |
@@ -435,7 +435,7 @@ host.http.port / host.http.token          // 懒启动，仅监听 127.0.0.1 的
 | 重复 activate 重复执行模块顶层副作用 | 模块缓存在 `entry.module`（同一扫描周期内复用），停用不再清空 |
 | 运行时 `scan()` 会停掉全部插件 | `scan()` 有活跃插件时拒绝，需 `stopAll()` 或 `scan({ force: true })` |
 
-**仍未做（评审轻微项，留待后续）**：越权审计落盘（当前 200 条内存环形 + `audit` 事件 + 日志）；进程外插件的资源配额 / 进程树限制。
+**后续已实现（2026-12-20）**：越权审计落盘/轮转 + `audit` 命令（`kernel/audit-log.js`，默认单文件 1 MiB、保留 `.1`/`.2` 两个历史文件 + 200 条内存环）；进程外资源配额（`runtime.limits`：内存轮询/输出总量/最长存活 → 超限终止 + 熔断）。**仍缺**：CPU 时间硬配额、原生 Job Object/进程数上限（纯 Node 无原生绑定；内存轮询是主进程软限额、macOS 跳过）。
 
 ## 定时任务 host.schedule（P2 §4.3）
 
