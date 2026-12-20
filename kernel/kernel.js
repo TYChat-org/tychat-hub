@@ -527,6 +527,7 @@ export class ServerKernel extends EventEmitter {
       this.#emitState(entry, null);
       return true;
     } catch (err) {
+      this.#scheduleClear(entry);
       this.#registry.unregisterPlugin(id);
       entry.state = 'Failed';
       entry.error = err?.message ?? String(err);
@@ -573,6 +574,7 @@ export class ServerKernel extends EventEmitter {
     }
 
     entry.state = 'Stopping';
+    this.#scheduleClear(entry);
     this.#emitState(entry, null);
 
     if (entry.proc) {
@@ -617,6 +619,11 @@ export class ServerKernel extends EventEmitter {
   // 进程外插件（S6）
   // -------------------------------------------------------------------------
 
+  /** 每个插件最多同时注册的定时任务数（host.schedule） */
+  static MAX_SCHEDULES = 32;
+  static MIN_SCHEDULE_INTERVAL_MS = 1000;
+  static MAX_SCHEDULE_INTERVAL_MS = 86400000;
+
   /** 允许进程插件远程调用的 HostApi 方法白名单 */
   static PROCESS_HOST_METHODS = new Set([
     'LogDebug',
@@ -644,6 +651,8 @@ export class ServerKernel extends EventEmitter {
     'StoreEnsureTable',
     'HttpPort',
     'HttpToken',
+    'Schedule',
+    'Unschedule',
   ]);
 
   /**
@@ -718,6 +727,7 @@ export class ServerKernel extends EventEmitter {
       this.#emitState(entry, null);
       return true;
     } catch (err) {
+      this.#scheduleClear(entry);
       await this.#cleanupProcess(entry);
       entry.state = 'Failed';
       entry.error = err?.message ?? String(err);
@@ -793,6 +803,19 @@ export class ServerKernel extends EventEmitter {
   });
 
   #dispatchHostCall(entry, host, method, args) {
+    if (method === 'Schedule') {
+      return this.#scheduleRegister(entry, {
+        name: Array.isArray(args) ? args[0] : undefined,
+        intervalMs: Array.isArray(args) ? args[1] : undefined,
+        once: Array.isArray(args) && !!args[2],
+        id: Array.isArray(args) ? args[3] : undefined,
+        payload: Array.isArray(args) ? args[4] : undefined,
+      });
+    }
+    if (method === 'Unschedule') {
+      this.#scheduleCancel(entry, Array.isArray(args) ? args[0] : undefined);
+      return { ok: true };
+    }
     if (!ServerKernel.PROCESS_HOST_METHODS.has(method)) {
       throw new Error(`不允许的 HostApi 方法：${String(method)}`);
     }
@@ -959,6 +982,112 @@ export class ServerKernel extends EventEmitter {
    * 事件与管道在 S3 接入。
    * @param {{manifest: object}} entry
    */
+  // ---- 定时任务（P2 §4.3 host.schedule）----
+  // 内核持 timer：进程内插件直接回调 handler；进程外插件到点发 ScheduleTick RPC（由 SDK 调 handler）。
+  // 插件停用/激活失败时 #scheduleClear 清理全部任务。
+
+  #scheduleRegister(entry, spec) {
+    const id = entry.manifest.id;
+    const name = typeof spec.name === 'string' ? spec.name.trim() : '';
+    if (!/^[A-Za-z0-9._-]{1,64}$/.test(name)) {
+      throw new Error('host.schedule: name 必须是 1–64 个 [A-Za-z0-9._-]');
+    }
+    const intervalMs = Number(spec.intervalMs);
+    if (!Number.isFinite(intervalMs) || !Number.isInteger(intervalMs)
+        || intervalMs < ServerKernel.MIN_SCHEDULE_INTERVAL_MS
+        || intervalMs > ServerKernel.MAX_SCHEDULE_INTERVAL_MS) {
+      throw new Error(`host.schedule: intervalMs 必须是 ${ServerKernel.MIN_SCHEDULE_INTERVAL_MS}..${ServerKernel.MAX_SCHEDULE_INTERVAL_MS} 的整数`);
+    }
+    const once = !!spec.once;
+    let sid = spec.id === undefined || spec.id === null ? '' : String(spec.id);
+    if (sid) {
+      if (!/^[A-Za-z0-9._:-]{1,80}$/.test(sid)) {
+        throw new Error('host.schedule: id 必须是 1–80 个 [A-Za-z0-9._:-]');
+      }
+    } else {
+      sid = `s${(entry.scheduleSeq = (entry.scheduleSeq || 0) + 1)}`;
+    }
+    if (!entry.schedules) entry.schedules = new Map();
+    const map = entry.schedules;
+    const existing = map.get(sid);
+    if (existing) {
+      clearTimeout(existing.timer);
+      clearInterval(existing.timer);
+      map.delete(sid);
+    }
+    if (map.size >= ServerKernel.MAX_SCHEDULES) {
+      throw new Error(`host.schedule: 每个插件最多 ${ServerKernel.MAX_SCHEDULES} 个定时任务`);
+    }
+    const rec = {
+      id: sid,
+      name,
+      intervalMs,
+      once,
+      payload: spec.payload,
+      handler: typeof spec.handler === 'function' ? spec.handler : null,
+      count: 0,
+      timer: null,
+    };
+    const fire = async () => {
+      if (entry.state !== 'Active') {
+        this.#scheduleCancel(entry, sid);
+        return;
+      }
+      rec.count += 1;
+      try {
+        if (rec.handler) {
+          await rec.handler(rec.payload, { id: sid, name, count: rec.count });
+        } else if (entry.proc) {
+          await entry.proc.request('ScheduleTick', {
+            id: sid,
+            name,
+            payload: rec.payload,
+            count: rec.count,
+          }, 5000);
+        }
+      } catch (err) {
+        this.#logger.warn(`[xprs] 定时任务 ${id}/${name}#${sid} 触发失败：${err?.message ?? err}`);
+      }
+      if (rec.once) {
+        const cur = entry.schedules && entry.schedules.get(sid);
+        if (cur === rec) {
+          clearTimeout(cur.timer);
+          clearInterval(cur.timer);
+          entry.schedules.delete(sid);
+        }
+      }
+    };
+    rec.timer = once ? setTimeout(fire, intervalMs) : setInterval(fire, intervalMs);
+    if (rec.timer && typeof rec.timer.unref === 'function') rec.timer.unref();
+    map.set(sid, rec);
+    this.#logger.debug(`[xprs] ${id} 注册定时任务 ${name}#${sid}（${intervalMs}ms${once ? '，一次性' : ''}）`);
+    return { id: sid };
+  }
+
+  #scheduleCancel(entry, sid) {
+    if (!entry.schedules) return { ok: true };
+    const key = sid === undefined || sid === null ? '' : String(sid);
+    const rec = entry.schedules.get(key);
+    if (rec) {
+      clearTimeout(rec.timer);
+      clearInterval(rec.timer);
+      entry.schedules.delete(key);
+    }
+    return { ok: true };
+  }
+
+  #scheduleClear(entry) {
+    if (!entry.schedules) return;
+    for (const rec of entry.schedules.values()) {
+      clearTimeout(rec.timer);
+      clearInterval(rec.timer);
+    }
+    entry.schedules.clear();
+  }
+
+  /**
+   * @param {{manifest: object}} entry
+   */
   #createHost(entry) {
     const self = this;
     const { id, name, version } = entry.manifest;
@@ -1072,6 +1201,33 @@ export class ServerKernel extends EventEmitter {
         }
         if (typeof fn !== 'function') throw new TypeError('管道 handler 必须是函数');
         this.#pipeline.register(id, stage, decl.priority, fn);
+      },
+
+      /**
+       * 注册定时任务（P2 §4.3）：内核持 timer，到点调用 handler（进程内）或 ScheduleTick（进程外 SDK）。
+       * 仅激活上下文有效；插件停用时内核自动清理。
+       * @param {string} scheduleName 任务名（1–64 个 [A-Za-z0-9._-]）
+       * @param {Function} fn handler(payload, {id,name,count})
+       * @param {number} intervalMs 间隔/延迟（1000..86400000 的整数）
+       * @param {{once?:boolean, payload?:any, id?:string}} [opts]
+       * @returns {string} 任务 id（传给 host.unschedule）
+       */
+      schedule: (scheduleName, fn, intervalMs, opts = {}) => {
+        assertAlive('host.schedule');
+        if (typeof fn !== 'function') throw new TypeError('host.schedule 的 handler 必须是函数');
+        const res = this.#scheduleRegister(entry, {
+          name: scheduleName,
+          intervalMs,
+          once: !!opts.once,
+          id: opts.id,
+          payload: opts.payload,
+          handler: fn,
+        });
+        return res.id;
+      },
+      unschedule: (sid) => {
+        assertAlive('host.unschedule');
+        this.#scheduleCancel(entry, sid);
       },
 
       /**

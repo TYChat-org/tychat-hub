@@ -38,6 +38,9 @@ export function definePlugin(impl = {}) {
   const eventHandlers = new Map();
   /** @type {Map<string, Function>} */
   const pipelineHandlers = new Map();
+  /** @type {Map<string, Function>} */
+  const scheduleHandlers = new Map();
+  let scheduleSeq = 0;
 
   let nextId = 1;
   /** @type {Map<number, {resolve:Function, reject:Function, timer:any}>} */
@@ -120,6 +123,31 @@ export function definePlugin(impl = {}) {
       set: (key, value) => callHost('ConfigSet', [key, value]),
       template: () => callHost('ConfigTemplate', []),
     },
+
+    /**
+     * 注册定时任务（服务端 host.schedule，P2 §4.3）：到点内核发 ScheduleTick 请求，
+     * SDK 调用这里的 handler。插件停用时内核自动清理；也可用 host.unschedule 主动取消。
+     * @param {string} name 任务名（1–64 个 [A-Za-z0-9._-]）
+     * @param {(payload:any, meta:{id:string,name:string,count:number})=>any} fn
+     * @param {number} intervalMs 1000..86400000 的整数
+     * @param {{once?:boolean,payload?:any,id?:string}} [opts]
+     * @returns {string} 任务 id
+     */
+    schedule: (name, fn, intervalMs, opts = {}) => {
+      if (typeof fn !== 'function') throw new TypeError('host.schedule 的 handler 必须是函数');
+      const id = opts.id ? String(opts.id) : `s${++scheduleSeq}-${Date.now()}`;
+      scheduleHandlers.set(id, fn);
+      callHost('Schedule', [String(name || ''), Number(intervalMs), !!opts.once, id, opts.payload]).catch((err) => {
+        scheduleHandlers.delete(id);
+        process.stderr.write(`[xprs-sdk] host.schedule 注册失败：${err?.message ?? err}\n`);
+      });
+      return id;
+    },
+    unschedule: (id) => {
+      const key = String(id || '');
+      scheduleHandlers.delete(key);
+      return callHost('Unschedule', [key]).catch(() => {});
+    },
   };
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -150,6 +178,14 @@ export function definePlugin(impl = {}) {
         if (!fn) return { action: 'pass' };
         const res = await fn(message);
         return res ?? { action: 'pass' };
+      }
+
+      case 'ScheduleTick': {
+        const p = msg.params ?? {};
+        const fn = scheduleHandlers.get(String(p.id));
+        if (typeof fn !== 'function') return {};
+        await fn(p.payload, { id: p.id, name: p.name, count: p.count });
+        return {};
       }
 
       default:

@@ -512,3 +512,74 @@ test('contributes.configuration：默认值/类型校验/模板/落盘；非法�
   assert.equal(saved.otherFree, 123);
   delete globalThis.__xprsCfg;
 });
+
+// ---------------------------------------------------------------------------
+// host.schedule（P2 §4.3）
+// ---------------------------------------------------------------------------
+
+test('host.schedule：进程内定时任务触发、payload/count 与停用清理', async () => {
+  const hubDir = makeHubDir();
+  writePlugin(hubDir, 'sched', manifest('sched'), `
+    export function activate(host) {
+      globalThis.__schedCalls = 0;
+      globalThis.__schedLast = null;
+      globalThis.__schedId = host.schedule('tick', (payload, meta) => {
+        globalThis.__schedCalls += 1;
+        globalThis.__schedLast = { payload, count: meta.count, id: meta.id, name: meta.name };
+      }, 1000, { payload: { x: 1 }, id: 'main' });
+    }
+  `);
+  const { store, hub } = makeHub();
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, hub, store, logger: silent });
+  await kernel.scan();
+  assert.equal(await kernel.activate('sched'), true);
+  assert.equal(globalThis.__schedId, 'main');
+  await new Promise((r) => setTimeout(r, 1250));
+  assert.ok(globalThis.__schedCalls >= 1);
+  assert.equal(globalThis.__schedLast.payload.x, 1);
+  assert.equal(globalThis.__schedLast.name, 'tick');
+  assert.equal(globalThis.__schedLast.id, 'main');
+  assert.ok(globalThis.__schedLast.count >= 1);
+  await kernel.deactivate('sched');
+  const calls = globalThis.__schedCalls;
+  await new Promise((r) => setTimeout(r, 1150));
+  assert.equal(globalThis.__schedCalls, calls);
+  delete globalThis.__schedCalls;
+  delete globalThis.__schedLast;
+  delete globalThis.__schedId;
+});
+
+test('host.schedule：参数校验、每插件上限 32 与 once 一次性', async () => {
+  const hubDir = makeHubDir();
+  writePlugin(hubDir, 'schedcheck', manifest('schedcheck'), `
+    export function activate(host) {
+      globalThis.__schedErrs = [];
+      const tryIt = (fn) => { try { fn(); } catch (e) { globalThis.__schedErrs.push(e.message); } };
+      tryIt(() => host.schedule('bad name!', () => {}, 1000));      // 非法 name
+      tryIt(() => host.schedule('fast', () => {}, 500));           // interval < 1000
+      tryIt(() => host.schedule('notfn', 'x', 1000));              // handler 不是函数
+      globalThis.__schedOnceCalls = 0;
+      host.schedule('once', () => { globalThis.__schedOnceCalls += 1; }, 1000, { once: true, id: 'o1' });
+      let ok = 0;
+      for (let i = 0; i < 33; i++) {
+        try { host.schedule('ok' + i, () => {}, 60000); ok += 1; } catch (e) { globalThis.__schedErrs.push(e.message); }
+      }
+      globalThis.__schedOk = ok;
+    }
+  `);
+  const { store, hub } = makeHub();
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, hub, store, logger: silent });
+  await kernel.scan();
+  assert.equal(await kernel.activate('schedcheck'), true);
+  assert.equal(globalThis.__schedOk, 31); // 32 个上限含一次性任务 once
+  assert.ok(globalThis.__schedErrs.some((m) => m.includes('name')));
+  assert.ok(globalThis.__schedErrs.some((m) => m.includes('intervalMs')));
+  assert.ok(globalThis.__schedErrs.some((m) => m.includes('handler')));
+  assert.ok(globalThis.__schedErrs.some((m) => m.includes('最多')));
+  await new Promise((r) => setTimeout(r, 1250));
+  assert.equal(globalThis.__schedOnceCalls, 1);
+  await kernel.deactivate('schedcheck');
+  delete globalThis.__schedErrs;
+  delete globalThis.__schedOk;
+  delete globalThis.__schedOnceCalls;
+});

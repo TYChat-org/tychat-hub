@@ -436,3 +436,12 @@ host.http.port / host.http.token          // 懒启动，仅监听 127.0.0.1 的
 | 运行时 `scan()` 会停掉全部插件 | `scan()` 有活跃插件时拒绝，需 `stopAll()` 或 `scan({ force: true })` |
 
 **仍未做（评审轻微项，留待后续）**：越权审计落盘（当前 200 条内存环形 + `audit` 事件 + 日志）；进程外插件的资源配额 / 进程树限制。
+
+## 定时任务 host.schedule（P2 §4.3）
+
+- 进程内插件与进程外 SDK 使用同一签名：`const id = host.schedule(name, handler, intervalMs, { once?, payload?, id? })`；
+  `host.unschedule(id)` 取消。到点调用 `handler(payload, { id, name, count })`（进程内直接回调；进程外向插件发 `ScheduleTick` 请求，5 s 超时）。
+- 约束：`name` 为 1–64 个 `[A-Za-z0-9._-]`；`intervalMs` 为 1000..86400000 的整数；每插件最多 32 个任务；同 id 覆盖旧任务；
+  `once: true` 触发一次后自动移除。插件停用、激活失败或进程退出后内核清理全部任务（`#scheduleClear`），tick 时插件非 Active 也会自清理。
+- 走 `HostCall` 线名白名单：`Schedule` / `Unschedule`（`PROCESS_HOST_METHODS`）；无需新权限（已信任插件模型，与 HostConfigGet/Set 一致）。
+- 测试：`hub/test/kernel-host-api.test.js`（进程内定时触发/停用清理/参数校验/上限）；进程外 SDK 的同样调用需在可 spawn 的真实进程环境验证。
