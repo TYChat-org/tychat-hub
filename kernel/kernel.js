@@ -1338,6 +1338,10 @@ export class ServerKernel extends EventEmitter {
         }
         if (typeof userId !== 'string' || !userId) throw new Error('host.sendTo: 缺 userId');
         const out = normalizeOutboundEnvelope(env, { from: 'server', to: userId });
+        if (out.body && out.body.card && typeof out.body.card === 'object'
+            && !Array.isArray(out.body.card) && !out.body.card.plugin) {
+          out.body = { ...out.body, card: { ...out.body.card, plugin: id } }; // 卡片交互路由回发送插件
+        }
         return hub.sendToUser(userId, out);
       },
 
@@ -1352,6 +1356,10 @@ export class ServerKernel extends EventEmitter {
           throw new Error('host.broadcast 不可用：内核未接入 Hub');
         }
         const out = normalizeOutboundEnvelope(env, { from: 'server', to: '' });
+        if (out.body && out.body.card && typeof out.body.card === 'object'
+            && !Array.isArray(out.body.card) && !out.body.card.plugin) {
+          out.body = { ...out.body, card: { ...out.body.card, plugin: id } }; // 卡片交互路由回发送插件
+        }
         return hub.broadcast(out);
       },
 

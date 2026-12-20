@@ -486,3 +486,10 @@ host.http.port / host.http.token          // 懒启动，仅监听 127.0.0.1 的
 - 卡片 `actions`（≤6）/`form`（≤8 字段）的声明与交互约定见 `protocol/docs/plugin-api.md §5`；`HostCardAction` 请求的 `values` 来自表单字段（按 name）。
 - 插件处理器逻辑：收到 `HostCardAction` 后可返回 `{text}`（客户端当普通消息发送）或 `{handled:true}`，也可用 `host.send` 发新消息呈现结果。
 - 测试：`hub/test/kernel-host-api.test.js`（`host.send` 第三参 card 后 `body.card.plugin === 'cardsend'`）。
+
+## 客户端插件发出的卡片（2026-12-21 补）
+
+- `hub` 的 `chat.send` 文本消息保留可选 `body.card`（对象且 ≤16 KiB；非对象/超限回 `BAD_FRAME`/`PAYLOAD_TOO_LARGE`；Inbound 管道 `replace` 只改文本、保留 card）；
+  `card.plugin` 真实性由客户端内核保证（`ChatSendAsUser` 强制填发送插件 id），Hub 原样落库/转发。
+- `host.sendTo` / `host.broadcast`：`env.body.card` 没有 `plugin` 时内核自动补发送方插件 id（与 `host.send` 一致）；已填则保留。
+- 测试：`hub/test/hub.test.js`（chat.send 带 card 落库/跨端回显、非法 card 被拒）；`hub/test/kernel-host-api.test.js`（sendTo/broadcast 自动补 plugin、已填不覆盖）。

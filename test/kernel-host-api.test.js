@@ -684,3 +684,25 @@ test('host.send 第四参数 decor：body.decor 落库/回带（角标/折叠/�
   assert.equal(body.decor.linkPreview.description, '链接说明');
   delete globalThis.__decorRes;
 });
+
+test('host.sendTo/broadcast 自动为卡片补 plugin 字段（已填则不覆盖）', async () => {
+  const hubDir = makeHubDir();
+  writePlugin(hubDir, 'cardcast', manifest('cardcast', ['ChatSend']), `
+    export function activate(host) {
+      host.sendTo('u_peer', { body: { kind: 'text', text: '私聊卡片', card: { title: 'A' } } });
+      host.broadcast({ body: { kind: 'text', text: '广播卡片', card: { title: 'B', plugin: 'explicit' } } });
+    }
+  `);
+  const { store, hub } = makeHub();
+  const sent = [];
+  hub.sendToUser = (uid, env) => { sent.push(env); return 1; };
+  hub.broadcast = (env) => { sent.push(env); return 1; };
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, hub, store, logger: silent });
+  await kernel.scan();
+  assert.equal(await kernel.activate('cardcast'), true);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].body.card.plugin, 'cardcast'); // 自动补发送方 id
+  assert.equal(sent[1].body.card.plugin, 'explicit'); // 插件已填 → 保留
+  assert.equal(sent[0].body.text, '私聊卡片');
+  assert.equal(sent[1].body.text, '广播卡片');
+});

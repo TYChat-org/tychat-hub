@@ -218,6 +218,49 @@ test('群聊消息扇出给频道成员', async () => {
   }
 });
 
+test('卡片随 chat.send 落库并跨端回显（客户端插件发交互卡片）', async () => {
+  const ctx = await startHub();
+  const a = new TestClient(ctx.hub.port);
+  const b = new TestClient(ctx.hub.port);
+  try {
+    await a.login('甲', INVITE);
+    await b.login('乙', INVITE);
+
+    a.sendEnv({
+      type: 'chat.send', to: DEFAULT_CHANNEL, via: 'myplugin',
+      body: {
+        kind: 'text', text: '请确认',
+        card: { title: '审批', plugin: 'myplugin', actions: [{ id: 'ok', label: '好' }] },
+      },
+    });
+    const ack = await a.waitFor('chat.ack');
+    const recvB = await b.waitFor('chat.recv');
+    assert.equal(ack.body.seq, 1);
+    assert.equal(recvB.body.text, '请确认');
+    assert.equal(recvB.body.card.title, '审批');
+    assert.equal(recvB.body.card.plugin, 'myplugin');
+    assert.equal(recvB.body.card.actions[0].id, 'ok');
+  } finally {
+    a.destroy();
+    b.destroy();
+    await stop(ctx);
+  }
+});
+
+test('chat.send 的 card 非法（非对象）被拒', async () => {
+  const ctx = await startHub();
+  const a = new TestClient(ctx.hub.port);
+  try {
+    await a.login('甲', INVITE);
+    a.sendEnv({ type: 'chat.send', to: DEFAULT_CHANNEL, body: { kind: 'text', text: 'x', card: 'oops' } });
+    const err = await a.waitFor('error');
+    assert.ok(err && err.body && typeof err.body.code === 'number', '非法 card 应返回错误帧');
+  } finally {
+    a.destroy();
+    await stop(ctx);
+  }
+});
+
 test('代发 via 跨端回显，非法 via 被拒', async () => {
   const ctx = await startHub();
   const a = new TestClient(ctx.hub.port);

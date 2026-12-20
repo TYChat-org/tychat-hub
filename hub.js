@@ -844,6 +844,20 @@ export class Hub {
         return;
       }
       storedBody = { kind, text };
+      // 客户端（插件经 ChatSendAsUser）可在文本消息上携带只读/交互卡片 card（≤16 KiB 对象）；
+      // 交互动作路由到 card.plugin（由客户端内核强制为发送插件 id；Hub 原样落库/转发）。
+      const cardVal = body.card;
+      if (cardVal !== undefined) {
+        if (!cardVal || typeof cardVal !== 'object' || Array.isArray(cardVal)) {
+          this.#sendError(client, ERR.BAD_FRAME, 'card 必须是对象', env.id);
+          return;
+        }
+        if (JSON.stringify(cardVal).length > 16384) {
+          this.#sendError(client, ERR.PAYLOAD_TOO_LARGE, '卡片超过 16 KiB', env.id);
+          return;
+        }
+        storedBody.card = cardVal;
+      }
     } else if (kind === 'file') {
       const f = body.file;
       if (!f || typeof f !== 'object' || typeof f.id !== 'string' || f.id.length === 0) {
@@ -932,7 +946,7 @@ export class Hub {
           rb.text.length > 0 &&
           rb.text.length <= MAX_TEXT_LEN
         ) {
-          storedBody = { kind: 'text', text: rb.text };
+          storedBody = { kind: 'text', text: rb.text, ...(storedBody.card ? { card: storedBody.card } : {}) };
           kind = 'text';
         }
       }
