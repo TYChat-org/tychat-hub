@@ -96,7 +96,11 @@ export function definePlugin(impl = {}) {
     },
 
     info: () => callHost('Info', []),
-    send: (channelId, text) => callHost('Send', [channelId, text]),
+    /**
+     * 以系统身份发消息；opts.card 为只读卡片（{title, body, fields}，见 plugin-api §5）。
+     */
+    send: (channelId, text, opts = {}) =>
+      callHost('Send', [channelId, text, opts && typeof opts === 'object' ? opts.card : undefined]),
     capabilities: () => callHost('Capabilities', []),
 
     log: {

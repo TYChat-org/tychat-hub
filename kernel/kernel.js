@@ -1313,11 +1313,11 @@ export class ServerKernel extends EventEmitter {
        * 以系统身份往频道发一条消息。需要 `chat.send` 权限。
        * @returns {{id:string, seq:number}}
        */
-      send: (channelId, text) => {
+      send: (channelId, text, card = null) => {
         assertAlive('host.send');
         requirePerm('ChatSend', 'host.send');
         if (!hub) throw new Error('host.send 不可用：内核未接入 Hub');
-        const res = hub.systemMessage(channelId, text);
+        const res = hub.systemMessage(channelId, text, card);
         if (!res) throw new Error(`频道不存在：${channelId}`);
         return res;
       },

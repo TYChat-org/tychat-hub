@@ -462,3 +462,11 @@ host.http.port / host.http.token          // 懒启动，仅监听 127.0.0.1 的
 - **局限**：没有 CPU 时间硬配额，也没有真正的 OS Job Object——`hub` 零 npm 依赖、纯 Node 无原生绑定；
   内存监控是软限额（轮询间隔、只看主进程、不含子进程树累计）；进程树终止在 Windows 依赖 `taskkill`。
 - 测试：`hub/test/limits.test.js`（内存输出解析、limits 默认/覆盖/非法校验；真进程超限→熔断→resetCircuit 的用例在不能 spawn 的环境自动跳过）。
+
+## 只读消息卡片（P2 §4.1 最小版）
+
+- 服务端插件：`host.send(channelId, text, { card: { title, body, fields: [{ label, value }] } })`（进程外 SDK 同签名；
+  核心把 `opts.card` 经 `HostCall Send` 第三参透传）；`hub.systemMessage(channel, text, card)` 把它放进消息 `body.card`。
+- `host.sendTo` / `host.broadcast` 的 `env.body.card` 原样保留（`normalizeOutboundEnvelope` 不裁剪 body）。
+- 无按钮/表单/交互（等 v2 契约窗口）；字段上限与截断规则见 `protocol/docs/plugin-api.md §5`。
+- 测试：`hub/test/kernel-host-api.test.js`（`host.send` 第三参 card 落库、`store.getMessage` 回带 `body.card`）。

@@ -612,3 +612,44 @@ test('auditQuery：越权审计落盘到 dataDir/audit/audit.jsonl，重启内�
   assert.ok(hist.length >= 3);
   assert.equal(hist[hist.length - 1].permission, 'ChatSend');
 });
+
+test('host.send 第三参数 card：消息 body.card 落库/回带（只读卡片）', async () => {
+  const hubDir = makeHubDir();
+  writePlugin(hubDir, 'cardsend', manifest('cardsend', ['ChatSend']), `
+    export function activate(host) {
+      globalThis.__cardRes = host.send('#general', '卡片正文', {
+        title: '卡片标题', body: '卡片说明', fields: [{ label: '状态', value: '正常' }],
+      });
+    }
+  `);
+  const { store, hub } = makeHub();
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, hub, store, logger: silent });
+  await kernel.scan();
+  assert.equal(await kernel.activate('cardsend'), true);
+  const res = globalThis.__cardRes;
+  assert.ok(res && res.id);
+  const row = store.getMessage(res.id); // 原始行：body 是 JSON 字符串
+  const body = JSON.parse(row.body);
+  assert.equal(body.text, '卡片正文');
+  assert.equal(body.card.title, '卡片标题');
+  assert.equal(body.card.body, '卡片说明');
+  assert.equal(body.card.fields[0].label, '状态');
+  assert.equal(body.card.fields[0].value, '正常');
+  delete globalThis.__cardRes;
+});
+
+test('host.send 不带 card 时不产生 body.card', async () => {
+  const hubDir = makeHubDir();
+  writePlugin(hubDir, 'cardnone', manifest('cardnone', ['ChatSend']), `
+    export function activate(host) {
+      globalThis.__cardNone = host.send('#general', '纯文本');
+    }
+  `);
+  const { store, hub } = makeHub();
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, hub, store, logger: silent });
+  await kernel.scan();
+  assert.equal(await kernel.activate('cardnone'), true);
+  const row = store.getMessage(globalThis.__cardNone.id);
+  assert.equal(JSON.parse(row.body).card, undefined);
+  delete globalThis.__cardNone;
+});
