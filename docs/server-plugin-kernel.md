@@ -470,3 +470,11 @@ host.http.port / host.http.token          // 懒启动，仅监听 127.0.0.1 的
 - `host.sendTo` / `host.broadcast` 的 `env.body.card` 原样保留（`normalizeOutboundEnvelope` 不裁剪 body）。
 - 无按钮/表单/交互（等 v2 契约窗口）；字段上限与截断规则见 `protocol/docs/plugin-api.md §5`。
 - 测试：`hub/test/kernel-host-api.test.js`（`host.send` 第三参 card 落库、`store.getMessage` 回带 `body.card`）。
+
+## 消息渲染装饰 decor（P2 §4.2）
+
+- `host.send(channelId, text, card, decor)`：第四参 `decor`（`{ badges?, fold?, linkPreview? }`，见 `protocol/docs/plugin-api.md §5`）写进消息 `body.decor`；
+  服务端 SDK：`host.send(channelId, text, { card, decor })`（经 `HostCall Send` 透传第三/四参）。
+- `sendTo`/`broadcast` 的 `env.body.decor` 原样保留；`store` 无需新列。
+- 客户端渲染为只读文本：角标进消息元信息，`fold`/`linkPreview` 作为正文末尾的文本块（`▸ 标题` / `[链接] 标题`），不做自动抓取（由插件提供文字）。
+- 测试：`hub/test/kernel-host-api.test.js`（host.send 第四参 decor 落库/回带）。

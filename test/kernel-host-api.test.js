@@ -653,3 +653,33 @@ test('host.send 不带 card 时不产生 body.card', async () => {
   assert.equal(JSON.parse(row.body).card, undefined);
   delete globalThis.__cardNone;
 });
+
+test('host.send 第四参数 decor：body.decor 落库/回带（角标/折叠/链接预览）', async () => {
+  const hubDir = makeHubDir();
+  writePlugin(hubDir, 'decor', manifest('decor', ['ChatSend']), `
+    export function activate(host) {
+      globalThis.__decorRes = host.send('#general', '装饰正文', null, {
+        badges: [{ text: '已翻译' }, { text: '重要' }],
+        fold: { title: '展开详情', text: '隐藏细节' },
+        linkPreview: { url: 'https://example.com/a', title: '示例链接', description: '链接说明' },
+      });
+    }
+  `);
+  const { store, hub } = makeHub();
+  const kernel = new ServerKernel({ trustPolicy: 'off', hubDir, hub, store, logger: silent });
+  await kernel.scan();
+  assert.equal(await kernel.activate('decor'), true);
+  const res = globalThis.__decorRes;
+  assert.ok(res && res.id);
+  const body = JSON.parse(store.getMessage(res.id).body);
+  assert.equal(body.text, '装饰正文');
+  assert.equal(body.card, undefined);
+  assert.equal(body.decor.badges.length, 2);
+  assert.equal(body.decor.badges[0].text, '已翻译');
+  assert.equal(body.decor.fold.title, '展开详情');
+  assert.equal(body.decor.fold.text, '隐藏细节');
+  assert.equal(body.decor.linkPreview.url, 'https://example.com/a');
+  assert.equal(body.decor.linkPreview.title, '示例链接');
+  assert.equal(body.decor.linkPreview.description, '链接说明');
+  delete globalThis.__decorRes;
+});

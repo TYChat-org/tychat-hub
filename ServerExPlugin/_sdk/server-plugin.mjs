@@ -97,10 +97,13 @@ export function definePlugin(impl = {}) {
 
     info: () => callHost('Info', []),
     /**
-     * 以系统身份发消息；opts.card 为只读卡片（{title, body, fields}，见 plugin-api §5）。
+     * 以系统身份发消息；opts.card 为只读卡片（{title, body, fields}）、opts.decor 为渲染装饰
+     * （badges/fold/linkPreview，见 plugin-api §5）。
      */
-    send: (channelId, text, opts = {}) =>
-      callHost('Send', [channelId, text, opts && typeof opts === 'object' ? opts.card : undefined]),
+    send: (channelId, text, opts = {}) => {
+      const o = opts && typeof opts === 'object' ? opts : {};
+      return callHost('Send', [channelId, text, o.card, o.decor]);
+    },
     capabilities: () => callHost('Capabilities', []),
 
     log: {

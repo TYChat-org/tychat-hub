@@ -246,14 +246,20 @@ export class Hub {
    * 以系统身份往频道发一条消息。
    * @returns {{id:string, seq:number}|null} 频道不存在时返回 null
    */
-  systemMessage(channel, text, card = null) {
+  systemMessage(channel, text, card = null, decor = null) {
     const ch = String(channel || DEFAULT_CHANNEL);
     if (!this.#store.getChannel(ch)) return null;
 
     const id = uuidv7();
     const ts = Date.now();
     const hasCard = card && typeof card === 'object' && !Array.isArray(card) && Object.keys(card).length > 0;
-    const body = { kind: 'text', text: String(text), ...(hasCard ? { card } : {}) };
+    const hasDecor = decor && typeof decor === 'object' && !Array.isArray(decor) && Object.keys(decor).length > 0;
+    const body = {
+      kind: 'text',
+      text: String(text),
+      ...(hasCard ? { card } : {}),
+      ...(hasDecor ? { decor } : {}),
+    };
     const { seq } = this.#store.appendMessage({
       id,
       channel: ch,
